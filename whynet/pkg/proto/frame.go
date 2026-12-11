@@ -17,10 +17,11 @@ import (
 const (
 	Version1 byte = 0x01
 
-	HeaderSize     = 15
-	MaxPayloadSize = 256 * 1024 // 256 KiB per frame
-	SessionIDSize  = 16
-	AuthBucketSec  = 30
+	HeaderSize         = 15
+	MaxPayloadSize     = 256 * 1024 // 256 KiB per frame
+	SessionIDSize      = 16
+	AuthBucketSec      = 30
+	AuthMaxSkewBuckets = 2880 // ±24h clock-skew tolerance for LXC/NAT VPS containers without NTP
 )
 
 // Frame types.
@@ -192,18 +193,35 @@ func CurrentAuthBucket(now time.Time) int64 {
 	return now.UTC().Unix() / AuthBucketSec
 }
 
-// VerifyAuthDigest validates a digest against [bucket-1, bucket, bucket+1] in constant time.
+// VerifyAuthDigest validates a digest against the current time bucket with clock-skew
+// tolerance (±24h) so unprivileged LXC/NAT VPS containers with drifted host clocks
+// still authenticate reliably over TLS 1.3 / QUIC 1-RTT.
 func VerifyAuthDigest(token string, sessionID [SessionIDSize]byte, digest []byte, now time.Time) bool {
 	if len(digest) != 32 {
 		return false
 	}
 	cur := CurrentAuthBucket(now)
+	// Fast path: check [-2, +2] (±60s) in constant time.
 	var ok int
-	for delta := int64(-1); delta <= 1; delta++ {
+	for delta := int64(-2); delta <= 2; delta++ {
 		expected := AuthDigest(token, sessionID, cur+delta)
 		ok |= subtle.ConstantTimeCompare(digest, expected[:])
 	}
-	return ok == 1
+	if ok == 1 {
+		return true
+	}
+	// Extended clock-skew tolerance for drifted VPS / container clocks.
+	for delta := int64(3); delta <= AuthMaxSkewBuckets; delta++ {
+		expPos := AuthDigest(token, sessionID, cur+delta)
+		if subtle.ConstantTimeCompare(digest, expPos[:]) == 1 {
+			return true
+		}
+		expNeg := AuthDigest(token, sessionID, cur-delta)
+		if subtle.ConstantTimeCompare(digest, expNeg[:]) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // HelloPayload carries QUIC lane authentication & session binding metadata.

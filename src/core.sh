@@ -2192,7 +2192,11 @@ update() {
     download "$is_update_name" "$is_new_ver"
     msg "更新成功, 当前 $is_show_name 版本: $(_green "$is_new_ver")\n"
     msg "$(_green "更新说明: https://github.com/$is_update_repo/releases/tag/$is_new_ver")\n"
-    if [[ $is_update_name != 'sh' ]]; then
+    if [[ $is_update_name == 'whynet' ]]; then
+        load whynet.sh
+        whynet_stop_existing
+        [[ -f $is_whynet_conf ]] && whynet_start_and_verify
+    elif [[ $is_update_name != 'sh' ]]; then
         manage restart "$is_update_name" &
     fi
     return 0

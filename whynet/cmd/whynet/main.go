@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	Version   = "v1.2.0"
+	Version   = "v1.2.1"
 	GitCommit = "dev"
 )
 
@@ -39,6 +39,8 @@ func main() {
 		runClient(os.Args[2:])
 	case "keygen":
 		runKeygen(os.Args[2:])
+	case "check":
+		runCheck(os.Args[2:])
 	case "bench":
 		runBench(os.Args[2:])
 	case "version", "-v", "--version":
@@ -60,6 +62,7 @@ Usage:
   whynet client  -c <client.json>
   whynet client  --url "whynet://..." [--socks 127.0.0.1:1080] [--http 127.0.0.1:1081] [--mode hybrid|race|udp|tls]
   whynet keygen  [--sni www.cloudflare.com] [--cert tls.cer] [--key tls.key] [--json]
+  whynet check   -c <server.json>
   whynet bench   [--mb 8]
   whynet version
 `, Version)
@@ -199,6 +202,53 @@ func runKeygen(args []string) {
 	if *keyPath != "" {
 		fmt.Printf("Key:       %s\n", *keyPath)
 	}
+}
+
+func runCheck(args []string) {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	cfgPath := fs.String("c", "", "path to server config JSON")
+	_ = fs.Parse(args)
+	if *cfgPath == "" {
+		log.Fatal("check requires -c <server.json>")
+	}
+	cfg, err := proto.LoadServerConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("load server config: %v", err)
+	}
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil || port == "" {
+		log.Fatalf("invalid listen address %q: %v", cfg.Listen, err)
+	}
+	pin := ""
+	if cfg.Cert != "" {
+		pin, _ = proto.CertPinSHA256File(cfg.Cert)
+	}
+	sni := cfg.SNI
+	if sni == "" {
+		sni = "localhost"
+	}
+	cli, err := client.New(&proto.ClientConfig{
+		Server:    "127.0.0.1:" + port,
+		Token:     cfg.Token,
+		SNI:       sni,
+		Mode:      proto.ModeHybrid,
+		Insecure:  true,
+		PinSHA256: pin,
+	}, log.New(io.Discard, "", 0))
+	if err != nil {
+		log.Fatalf("init check client: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		log.Fatalf("self-check handshake failed on 127.0.0.1:%s: %v", port, err)
+	}
+	// Give the second lane up to 250ms to finish attaching if both are enabled.
+	time.Sleep(150 * time.Millisecond)
+	tlsSt, udpSt := cli.Session().LaneSnapshot()
+	fmt.Printf("OK port=%s tls=%v quic=%v mode=%s\n", port, tlsSt.Healthy, udpSt.Healthy, cfg.Mode)
 }
 
 func runBench(args []string) {

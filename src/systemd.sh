@@ -224,12 +224,10 @@ description="why666 WhyNet Dual-Plane Hybrid Accelerated Service"
 
 command="${is_whynet_bin}"
 command_args="server -c ${is_whynet_conf}"
-command_background=true
+command_background="yes"
 pidfile="/run/\${RC_SVCNAME}.pid"
 output_log="${is_whynet_log}"
 error_log="${is_whynet_log}"
-
-supervisor=supervise-daemon
 
 depend() {
     need net

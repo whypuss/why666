@@ -4,32 +4,45 @@
 whynet_ensure_bin() {
     mkdir -m 700 -p "$is_whynet_dir"
     mkdir -p "$is_core_dir/bin" "$is_log_dir"
-    if [[ ! -x $is_whynet_bin ]]; then
-        msg "$(_yellow "未检测到 whynet 核心, 正在获取最新版 whynet-linux-${is_arch}...")"
+
+    local cur_bin_ver=""
+    if [[ -x $is_whynet_bin ]]; then
+        cur_bin_ver=$("$is_whynet_bin" version 2>/dev/null | awk '{print $2}' | head -n1)
+    fi
+
+    # Build from local source tree first when running --local-install with Go toolchain (CI / dev)
+    local _src_dir=""
+    if [[ -f "$is_sh_dir/whynet/go.mod" ]]; then
+        _src_dir="$is_sh_dir/whynet"
+    elif [[ -f "$PWD/whynet/go.mod" ]]; then
+        _src_dir="$PWD/whynet"
+    fi
+
+    if [[ $_src_dir && $(type -P go) && $cur_bin_ver != "$is_sh_ver" ]]; then
+        msg "$(_yellow "检测到本地 Go 源码环境, 正在编译 whynet (${is_sh_ver})...")"
+        if (cd "$_src_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=${is_sh_ver}" -o "$is_whynet_bin" ./cmd/whynet); then
+            chmod +x "$is_whynet_bin"
+            is_whynet_installed=1
+            is_whynet_ver=$("$is_whynet_bin" version 2>/dev/null | awk '{print $2}' | head -n1)
+            msg "$(_green "whynet 核心就绪 ($is_whynet_ver)")"
+            return 0
+        fi
+    fi
+
+    # Auto-install or auto-upgrade prebuilt binary when missing or older than script version
+    if [[ ! -x $is_whynet_bin || ( $is_sh_ver && $cur_bin_ver && $cur_bin_ver != "$is_sh_ver" ) ]]; then
+        msg "$(_yellow "正在获取最新版 whynet-linux-${is_arch} (${cur_bin_ver:-未安装} -> ${is_sh_ver})...")"
         load download.sh
         local _prev_dont_exit=$is_dont_auto_exit
         is_dont_auto_exit=1
         if download whynet 2>/dev/null && [[ -x $is_whynet_bin ]]; then
             is_dont_auto_exit=$_prev_dont_exit
+        elif [[ -x $is_whynet_bin ]]; then
+            # Keep existing working binary if GitHub release for new tag is still publishing
+            is_dont_auto_exit=$_prev_dont_exit
         else
             is_dont_auto_exit=$_prev_dont_exit
-            # Fallback: build from bundled Go source when running from local repo / pre-release
-            local _src_dir=""
-            if [[ -f "$is_sh_dir/whynet/go.mod" ]]; then
-                _src_dir="$is_sh_dir/whynet"
-            elif [[ -f "$PWD/whynet/go.mod" ]]; then
-                _src_dir="$PWD/whynet"
-            fi
-            if [[ $_src_dir && $(type -P go) ]]; then
-                msg "$(_yellow "未找到已发布的预编译包, 检测到 Go 环境, 正在本地源码编译 whynet...")"
-                if (cd "$_src_dir" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=${is_sh_ver}" -o "$is_whynet_bin" ./cmd/whynet); then
-                    chmod +x "$is_whynet_bin"
-                else
-                    err "本地源码编译 whynet 失败."
-                fi
-            else
-                err "下载 whynet-linux-${is_arch} 失败, 且本地无 Go 编译环境. 请确认仓库已发布含 whynet 资产的 Release (https://github.com/${is_whynet_repo}/releases)."
-            fi
+            err "下载 whynet-linux-${is_arch} 失败. 请检查网络连接或确认 Release 已发布 (https://github.com/${is_whynet_repo}/releases)."
         fi
         is_whynet_installed=1
         is_whynet_ver=$("$is_whynet_bin" version 2>/dev/null | awk '{print $2}' | head -n1)
@@ -50,10 +63,97 @@ whynet_cert_pin() {
     fi
 }
 
+whynet_open_firewall() {
+    local p=$1
+    [[ ! $p =~ ^[0-9]+$ ]] && return 0
+    if type -P ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "${p}/tcp" &>/dev/null || true
+        ufw allow "${p}/udp" &>/dev/null || true
+    fi
+    if type -P firewall-cmd &>/dev/null && firewall-cmd --state &>/dev/null; then
+        firewall-cmd --permanent --add-port="${p}/tcp" &>/dev/null || true
+        firewall-cmd --permanent --add-port="${p}/udp" &>/dev/null || true
+        firewall-cmd --reload &>/dev/null || true
+    fi
+}
+
+whynet_stop_existing() {
+    load systemd.sh
+    manage stop whynet &>/dev/null || true
+    if type -P pkill &>/dev/null; then
+        pkill -x "$(basename "$is_whynet_bin")" 2>/dev/null || true
+    elif type -P killall &>/dev/null; then
+        killall "$(basename "$is_whynet_bin")" 2>/dev/null || true
+    fi
+    sleep 0.3 2>/dev/null || sleep 1
+}
+
+whynet_assert_port_free() {
+    local check_p=$1
+    # 1. Check sing-box managed inbound configs
+    if [[ -d $is_conf_dir ]]; then
+        local f fp
+        for f in "$is_conf_dir"/*.json; do
+            [[ -f $f ]] || continue
+            fp=$(jq -r '.inbounds[0].listen_port // empty' "$f" 2>/dev/null)
+            if [[ $fp == "$check_p" ]]; then
+                err "端口 ${check_p} 已被现有 sing-box 节点 ($(basename "$f")) 占用!\n请先删除该节点: $(_green "$is_app del $(basename "$f")") , 或改用其他空闲端口."
+            fi
+        done
+    fi
+    # 2. Check live OS sockets (after stopping existing whynet)
+    local hit=""
+    if type -P ss &>/dev/null; then
+        hit=$(ss -tulnp 2>/dev/null | grep -E ":${check_p}([[:space:]]|$)" || true)
+    elif type -P netstat &>/dev/null; then
+        hit=$(netstat -tulnp 2>/dev/null | grep -E ":${check_p}([[:space:]]|$)" || true)
+    fi
+    if [[ $hit ]]; then
+        err "端口 ${check_p} 当前已被系统其他进程占用, WhyNet 无法绑定:\n${hit}\n请释放该端口或改用其他空闲端口."
+    fi
+}
+
+whynet_start_and_verify() {
+    mkdir -p "$is_log_dir"
+    touch "$is_whynet_log"
+    chmod 600 "$is_whynet_log" 2>/dev/null || true
+
+    load systemd.sh
+    install_service whynet &>/dev/null || true
+    manage restart whynet &>/dev/null || true
+    sleep 1
+
+    # Container / OpenRC fallback: if service supervisor didn't start whynet, launch directly in background.
+    if ! _is_svc_running "$is_whynet_service_name" "$is_whynet_bin"; then
+        nohup "$is_whynet_bin" server -c "$is_whynet_conf" >>"$is_whynet_log" 2>&1 </dev/null &
+        sleep 1
+    fi
+
+    if ! _is_svc_running "$is_whynet_service_name" "$is_whynet_bin"; then
+        local recent_log=""
+        [[ -f $is_whynet_log ]] && recent_log=$(tail -n 20 "$is_whynet_log" 2>/dev/null)
+        err "WhyNet 服务启动失败! 最近日志 (${is_whynet_log}):\n${recent_log:-无日志输出}"
+    fi
+
+    whynet_selfcheck_msg=""
+    if [[ ! ${WHYNET_SKIP_SELFCHECK:-} ]] && "$is_whynet_bin" --help 2>&1 | grep -q 'whynet check'; then
+        local chk_out
+        if chk_out=$("$is_whynet_bin" check -c "$is_whynet_conf" 2>&1); then
+            whynet_selfcheck_msg="$chk_out"
+        else
+            local recent_log=""
+            [[ -f $is_whynet_log ]] && recent_log=$(tail -n 20 "$is_whynet_log" 2>/dev/null)
+            err "WhyNet 进程已启动但本地握手自检失败: ${chk_out}\n日志:\n${recent_log}"
+        fi
+    fi
+}
+
 whynet_build_info() {
     whynet_url=""
     whynet_client_cmd=""
     whynet_cur_port=""
+    whynet_cur_ext_port=""
+    whynet_cur_share_port=""
     whynet_cur_mode=""
     whynet_cur_sni=""
     whynet_cur_token=""
@@ -67,6 +167,13 @@ whynet_build_info() {
     local listen_val
     listen_val=$(jq -r '.listen // ":8443"' "$is_whynet_conf")
     whynet_cur_port=${listen_val##*:}
+    whynet_cur_ext_port=$(jq -r '.ext_port // 0' "$is_whynet_conf")
+    if [[ $whynet_cur_ext_port =~ ^[0-9]+$ && $whynet_cur_ext_port -gt 0 ]]; then
+        whynet_cur_share_port=$whynet_cur_ext_port
+    else
+        whynet_cur_ext_port=0
+        whynet_cur_share_port=$whynet_cur_port
+    fi
     whynet_cur_mode=$(jq -r '.mode // "hybrid"' "$is_whynet_conf")
     whynet_cur_sni=$(jq -r '.sni // "www.cloudflare.com"' "$is_whynet_conf")
     whynet_cur_token=$(jq -r '.token // empty' "$is_whynet_conf")
@@ -88,35 +195,66 @@ whynet_build_info() {
     [[ $whynet_cur_up && $whynet_cur_up != "0" ]] && q+="&up=${whynet_cur_up}"
     [[ $whynet_cur_down && $whynet_cur_down != "0" ]] && q+="&down=${whynet_cur_down}"
 
-    whynet_url="whynet://${enc_tok}@${fmt_host}:${whynet_cur_port}?${q}#why666-whynet-${host_ip}"
+    whynet_url="whynet://${enc_tok}@${fmt_host}:${whynet_cur_share_port}?${q}#why666-whynet-${host_ip}"
     whynet_client_cmd="whynet client --url '${whynet_url}' --socks 127.0.0.1:1080 --http 127.0.0.1:1081"
     return 0
 }
 
 whynet_setup() {
     local want_port=${1:-auto}
-    local want_mode=${2:-hybrid}
-    local want_sni=${3:-$is_random_servername}
-    local want_token=${4:-}
+    local arg2=${2:-hybrid}
+    local arg3=${3:-}
+    local arg4=${4:-}
     local want_up=${5:-0}
     local want_down=${6:-0}
 
-    want_mode=${want_mode,,}
-    [[ ! $want_mode || $want_mode == "auto" ]] && want_mode="hybrid"
-    whynet_validate_mode "$want_mode" || err "不支持的 WhyNet 模式: $want_mode (仅支持 hybrid / race / udp / tls)"
+    local want_mode="hybrid"
+    local want_sni=""
+    local want_token=""
+    local want_ext_port=0
+
+    # Flexible CLI parsing:
+    #   yy add whynet 83                     -> listen 83, hybrid
+    #   yy add whynet 83 11882               -> listen 83, NAT external port 11882, hybrid
+    #   yy add whynet 83 hybrid 11882        -> listen 83, hybrid, NAT external port 11882
+    #   yy add whynet 83 hybrid www.ebay.com -> listen 83, hybrid, SNI www.ebay.com
+    if [[ $arg2 =~ ^[0-9]+$ && $arg2 -ge 1 && $arg2 -le 65535 ]]; then
+        want_ext_port=$arg2
+        want_mode="hybrid"
+        want_sni=$arg3
+        want_token=$arg4
+    else
+        want_mode=${arg2,,}
+        [[ ! $want_mode || $want_mode == "auto" ]] && want_mode="hybrid"
+        whynet_validate_mode "$want_mode" || err "不支持的 WhyNet 模式: $want_mode (仅支持 hybrid / race / udp / tls, 或填入 NAT 外部端口)"
+        if [[ $arg3 =~ ^[0-9]+$ && $arg3 -ge 1 && $arg3 -le 65535 ]]; then
+            want_ext_port=$arg3
+            want_token=$arg4
+        else
+            want_sni=$arg3
+            if [[ $arg4 =~ ^[0-9]+$ && $arg4 -ge 1 && $arg4 -le 65535 ]]; then
+                want_ext_port=$arg4
+            else
+                want_token=$arg4
+            fi
+        fi
+    fi
+
+    whynet_ensure_bin
+    whynet_stop_existing
 
     if [[ ! $want_port || $want_port == "auto" ]]; then
+        is_used_port=""
         get_port
         want_port=$tmp_port
     else
         [[ ! $want_port =~ ^[0-9]+$ || $want_port -lt 1 || $want_port -gt 65535 ]] && err "无效端口: $want_port (范围 1-65535)"
+        whynet_assert_port_free "$want_port"
     fi
 
     [[ ! $want_sni || $want_sni == "auto" ]] && want_sni=$is_random_servername
     [[ ! $want_up =~ ^[0-9]+$ ]] && want_up=0
     [[ ! $want_down =~ ^[0-9]+$ ]] && want_down=0
-
-    whynet_ensure_bin
 
     mkdir -m 700 -p "$is_whynet_dir"
     chmod 700 "$is_whynet_dir"
@@ -134,6 +272,7 @@ whynet_setup() {
         umask 077
         jq -n \
             --arg listen ":${want_port}" \
+            --argjson ext_port "$want_ext_port" \
             --arg token "$want_token" \
             --arg cert "$is_whynet_cert" \
             --arg key "$is_whynet_key" \
@@ -143,6 +282,7 @@ whynet_setup() {
             --argjson down "$want_down" \
             '{
                 listen: $listen,
+                ext_port: $ext_port,
                 token: $token,
                 cert: $cert,
                 key: $key,
@@ -157,10 +297,8 @@ whynet_setup() {
     )
     chmod 600 "$is_whynet_conf"
 
-    load systemd.sh
-    install_service whynet &>/dev/null
-    manage restart whynet &>/dev/null
-    sleep 1
+    whynet_open_firewall "$want_port"
+    whynet_start_and_verify
 
     if [[ ! $is_quiet && ! $is_dont_show_info ]]; then
         whynet_info
@@ -183,9 +321,15 @@ whynet_info() {
 
     msg "\n-------------- WhyNet (TLS 1.3 + QUIC/UDP 混合加速) -------------"
     msg "状态 (status)\t\t= $st"
+    [[ $whynet_selfcheck_msg ]] && msg "本机握手自检\t\t= $(_green "$whynet_selfcheck_msg")"
     msg "协议 (protocol)\t\t= \e[45mwhynet (TLS 1.3 TCP + QUIC UDP 同端口双通道)\e[0m"
     msg "地址 (address)\t\t= \e[45m${whynet_cur_addr}\e[0m"
-    msg "端口 (port TCP+UDP)\t= \e[45m${whynet_cur_port}\e[0m"
+    if [[ $whynet_cur_ext_port -gt 0 && $whynet_cur_ext_port != "$whynet_cur_port" ]]; then
+        msg "本机监听端口\t\t= \e[45m${whynet_cur_port} (TCP+UDP)\e[0m"
+        msg "NAT 外部端口\t\t= \e[45m${whynet_cur_ext_port} -> ${whynet_cur_port}\e[0m"
+    else
+        msg "端口 (port TCP+UDP)\t= \e[45m${whynet_cur_port}\e[0m"
+    fi
     msg "加速模式 (mode)\t\t= \e[45m${whynet_cur_mode}\e[0m"
     msg "认证密钥 (token)\t= \e[45m${whynet_cur_token}\e[0m"
     msg "伪装 SNI (sni)\t\t= \e[45m${whynet_cur_sni}\e[0m"
@@ -205,7 +349,7 @@ whynet_client_json() {
     local fmt_host=$whynet_cur_addr
     [[ $fmt_host == *:* ]] && fmt_host="[$fmt_host]"
     jq -n \
-        --arg server "${fmt_host}:${whynet_cur_port}" \
+        --arg server "${fmt_host}:${whynet_cur_share_port}" \
         --arg token "$whynet_cur_token" \
         --arg sni "$whynet_cur_sni" \
         --arg mode "$whynet_cur_mode" \
@@ -245,8 +389,8 @@ whynet_switch_mode() {
 
     (umask 077 && jq --arg m "$new_m" '.mode = $m' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
     chmod 600 "$is_whynet_conf"
-    manage restart whynet &>/dev/null
-    sleep 1
+    whynet_stop_existing
+    whynet_start_and_verify
     msg "\n已切换 WhyNet 加速模式: $(_green "$cur -> $new_m")\n"
     [[ ! $is_quiet ]] && whynet_info
 }
@@ -254,22 +398,97 @@ whynet_switch_mode() {
 whynet_change_port() {
     [[ ! -f $is_whynet_conf ]] && err "尚未配置 WhyNet 协议."
     local new_p=$1
+    local new_ext=${2:-}
+    whynet_stop_existing
+
     if [[ ! $new_p || $new_p == "auto" ]]; then
+        is_used_port=""
         get_port
         new_p=$tmp_port
+    else
+        [[ ! $new_p =~ ^[0-9]+$ || $new_p -lt 1 || $new_p -gt 65535 ]] && err "无效端口: $new_p (范围 1-65535)"
+        whynet_assert_port_free "$new_p"
     fi
-    [[ ! $new_p =~ ^[0-9]+$ || $new_p -lt 1 || $new_p -gt 65535 ]] && err "无效端口: $new_p (范围 1-65535)"
-    (umask 077 && jq --arg l ":${new_p}" '.listen = $l' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+
+    if [[ $new_ext ]]; then
+        [[ ! $new_ext =~ ^[0-9]+$ || $new_ext -gt 65535 ]] && err "无效 NAT 外部端口: $new_ext (范围 0-65535, 0 表示直连)"
+        (umask 077 && jq --arg l ":${new_p}" --argjson ep "$new_ext" '.listen = $l | .ext_port = $ep' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+    else
+        (umask 077 && jq --arg l ":${new_p}" '.listen = $l' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+    fi
     chmod 600 "$is_whynet_conf"
-    manage restart whynet &>/dev/null
-    sleep 1
+    whynet_open_firewall "$new_p"
+    whynet_start_and_verify
     msg "\n已更新 WhyNet 同端口 (TCP+UDP): $(_green "$new_p")\n"
     [[ ! $is_quiet ]] && whynet_info
 }
 
+whynet_set_nat_port() {
+    [[ ! -f $is_whynet_conf ]] && err "尚未配置 WhyNet 协议."
+    local ext_p=${1:-0}
+    [[ ! $ext_p =~ ^[0-9]+$ || $ext_p -gt 65535 ]] && err "无效 NAT 外部端口: $ext_p (范围 0-65535, 0 表示直连无转发)"
+    (umask 077 && jq --argjson ep "$ext_p" '.ext_port = $ep' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+    chmod 600 "$is_whynet_conf"
+    msg "\n已设置 NAT 外部映射端口: $(_green "$ext_p")\n"
+    [[ ! $is_quiet ]] && whynet_info
+}
+
+whynet_doctor() {
+    msg "\n============== WhyNet 全链路自检诊断 (doctor) =============="
+    msg "1) 系统时间 (UTC): $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+    if [[ -x $is_whynet_bin ]]; then
+        msg "2) 内核版本: $("$is_whynet_bin" version 2>&1)"
+    else
+        msg "2) 内核版本: $(_red_bg "未安装 ($is_whynet_bin)")"
+        return 1
+    fi
+
+    if [[ ! -f $is_whynet_conf ]]; then
+        msg "3) 配置文件: $(_red_bg "不存在 ($is_whynet_conf)") — 请先运行: yy add whynet <端口>"
+        return 1
+    fi
+
+    whynet_build_info
+    msg "3) 配置端口: 本机监听 :${whynet_cur_port} (NAT 外部端口: ${whynet_cur_ext_port:-0}) | 模式: ${whynet_cur_mode}"
+
+    if _is_svc_running "$is_whynet_service_name" "$is_whynet_bin"; then
+        msg "4) 服务进程: $(_green "running")"
+    else
+        msg "4) 服务进程: $(_red_bg "stopped") — 正在尝试自动拉起..."
+        whynet_start_and_verify
+    fi
+
+    msg "5) 端口监听状态 (TCP + UDP :${whynet_cur_port}):"
+    if type -P ss &>/dev/null; then
+        ss -tulnp 2>/dev/null | grep -E ":${whynet_cur_port}([[:space:]]|$)" || msg "   $(_yellow "(未在 ss 中检测到 :${whynet_cur_port})")"
+    elif type -P netstat &>/dev/null; then
+        netstat -tulnp 2>/dev/null | grep -E ":${whynet_cur_port}([[:space:]]|$)" || msg "   $(_yellow "(未在 netstat 中检测到 :${whynet_cur_port})")"
+    fi
+
+    if "$is_whynet_bin" --help 2>&1 | grep -q 'whynet check'; then
+        local chk
+        if chk=$("$is_whynet_bin" check -c "$is_whynet_conf" 2>&1); then
+            msg "6) 本机双通道握手自检: $(_green "$chk")"
+        else
+            msg "6) 本机双通道握手自检: $(_red_bg "失败") -> $chk"
+        fi
+    else
+        msg "6) 本机双通道握手自检: $(_yellow "当前 whynet 内核较旧, 请运行 yy update whynet 升级")"
+    fi
+
+    if [[ -f $is_whynet_log ]]; then
+        msg "7) 最近日志 (${is_whynet_log}):"
+        tail -n 15 "$is_whynet_log"
+    fi
+
+    msg "8) 客户端导入链接:"
+    msg "\e[4;45m${whynet_url}\e[0m"
+    msg "============================================================\n"
+}
+
 whynet_del() {
-    manage stop whynet &>/dev/null
-    manage disable whynet &>/dev/null
+    whynet_stop_existing
+    manage disable whynet &>/dev/null || true
     if [[ $is_systemd ]]; then
         rm -f "/lib/systemd/system/${is_whynet_service_name}.service"
         systemctl daemon-reload &>/dev/null
@@ -287,7 +506,9 @@ whynet_menu() {
         "查看 WhyNet 节点信息与分享链接"
         "导出客户端配置文件 (client.json)"
         "切换加速模式 (hybrid / race / udp / tls)"
-        "更换端口 (随机或指定)"
+        "更换端口 (随机或指定本机端口)"
+        "设置 NAT VPS 外部转发端口"
+        "全链路自检与故障诊断 (whynet doctor)"
         "运行本地回环压测 (whynet bench)"
         "重启 WhyNet 服务"
         "更新 WhyNet 内核"
@@ -301,20 +522,25 @@ whynet_menu() {
     3) whynet_client_json ;;
     4) whynet_switch_mode ;;
     5)
-        ask string _wp "请输入新端口 (直接回车随机分配): "
+        ask string _wp "请输入本机监听端口 (直接回车随机分配): "
         whynet_change_port "${_wp:-auto}"
         ;;
     6)
+        ask string _wep "请输入 NAT 外部映射端口 (填 0 取消外部映射): "
+        whynet_set_nat_port "${_wep:-0}"
+        ;;
+    7) whynet_doctor ;;
+    8)
         whynet_ensure_bin
         "$is_whynet_bin" bench --mb 4
         ;;
-    7)
-        manage restart whynet &>/dev/null
-        sleep 1
+    9)
+        whynet_stop_existing
+        whynet_start_and_verify
         whynet_info
         ;;
-    8) update whynet ;;
-    9) whynet_del ;;
+    10) update whynet ;;
+    11) whynet_del ;;
     esac
 }
 
@@ -349,7 +575,13 @@ whynet_main() {
         whynet_switch_mode "$2"
         ;;
     port)
-        whynet_change_port "${2:-auto}"
+        whynet_change_port "${2:-auto}" "${3:-}"
+        ;;
+    nat | ext | extport)
+        whynet_set_nat_port "${2:-0}"
+        ;;
+    check | doctor | diag)
+        whynet_doctor
         ;;
     bench)
         whynet_ensure_bin
@@ -362,9 +594,14 @@ whynet_main() {
             msg "\nWhyNet: $(_red_bg stopped)\n"
         fi
         ;;
-    start | stop | restart)
-        manage "$1" whynet &
-        msg "\nWhyNet 执行: $(_green "$1")\n"
+    start | restart)
+        whynet_stop_existing
+        whynet_start_and_verify
+        msg "\nWhyNet 执行: $(_green "$1") (running)\n"
+        ;;
+    stop)
+        whynet_stop_existing
+        msg "\nWhyNet 执行: $(_green "stop")\n"
         ;;
     log)
         if [[ -f $is_whynet_log ]]; then
@@ -380,7 +617,7 @@ whynet_main() {
         whynet_del
         ;;
     *)
-        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|bench|status|restart|log|update|del]"
+        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|nat|doctor|bench|status|restart|log|update|del]"
         ;;
     esac
 }

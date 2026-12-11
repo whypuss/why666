@@ -128,7 +128,8 @@ ai_export_json() {
             --arg ver "${is_whynet_ver:-}" \
             --arg mode "${whynet_cur_mode:-hybrid}" \
             --arg addr "${whynet_cur_addr:-$ip}" \
-            --argjson port "${whynet_cur_port:-0}" \
+            --argjson port "${whynet_cur_share_port:-${whynet_cur_port:-0}}" \
+            --argjson listen_port "${whynet_cur_port:-0}" \
             --arg sni "${whynet_cur_sni:-}" \
             --arg token "${whynet_cur_token:-}" \
             --arg pin "${whynet_cur_pin:-}" \
@@ -141,6 +142,7 @@ ai_export_json() {
                 mode: $mode,
                 address: $addr,
                 port: $port,
+                listen_port: $listen_port,
                 sni: $sni,
                 token: $token,
                 pin_sha256: $pin,

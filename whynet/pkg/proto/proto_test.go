@@ -87,8 +87,11 @@ func TestAuthDigestWindow(t *testing.T) {
 	if VerifyAuthDigest("wrong-token", sid, digest[:], now) {
 		t.Fatal("expected wrong token to fail")
 	}
-	if VerifyAuthDigest("secret-token", sid, digest[:], now.Add(5*time.Minute)) {
-		t.Fatal("expected expired bucket digest to fail")
+	if !VerifyAuthDigest("secret-token", sid, digest[:], now.Add(10*time.Minute)) {
+		t.Fatal("expected clock-skewed VPS bucket (+10m) to verify")
+	}
+	if VerifyAuthDigest("secret-token", sid, digest[:], now.Add(48*time.Hour)) {
+		t.Fatal("expected expired bucket digest (+48h) to fail")
 	}
 }
 

@@ -45,4 +45,13 @@ printf '%s' "$JSON_AFTER" | jq -e '
   || fail "sing-box check failed after Alpine CRUD"
 pass "Alpine BusyBox CRUD & yy ai json passed"
 
+# Test WhyNet on Alpine (OpenRC script + background fallback + NAT external port)
+yy add whynet 22005 32005 >/dev/null
+[[ -f /etc/init.d/why666-whynet && -x /etc/init.d/why666-whynet ]] || fail "OpenRC /etc/init.d/why666-whynet missing"
+! grep -q 'supervisor=supervise-daemon' /etc/init.d/why666-whynet || fail "OpenRC why666-whynet must not combine supervise-daemon with command_background"
+yy whynet url | grep -q ':32005?' || fail "Alpine NAT external port 32005 not reflected in whynet:// URL"
+yy whynet status | grep -q 'running' || fail "WhyNet not running on Alpine"
+yy whynet del >/dev/null
+pass "Alpine OpenRC WhyNet daemon + NAT external port verified"
+
 echo "ALL ALPINE COMPATIBILITY TESTS PASSED"

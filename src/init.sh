@@ -164,7 +164,7 @@ _is_svc_running() {
     elif [[ $is_openrc ]]; then
         rc-service "$svc" status &>/dev/null && return 0
     fi
-    [[ $bin ]] && pgrep -x "$(basename "$bin")" &>/dev/null && return 0
+    [[ $bin ]] && { pgrep -x "$(basename "$bin")" &>/dev/null || pidof "$(basename "$bin")" &>/dev/null; } && return 0
     return 1
 }
 

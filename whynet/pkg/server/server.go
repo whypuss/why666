@@ -113,6 +113,7 @@ func (s *Server) Addr() string {
 // Start binds TCP (TLS 1.3) and UDP (QUIC) sockets on the same port and begins serving.
 func (s *Server) Start() error {
 	listenAddr := s.cfg.Listen
+	quicAddr := s.cfg.Listen
 
 	if s.cfg.TLSEnabled() {
 		tlsConf := &tls.Config{
@@ -125,8 +126,11 @@ func (s *Server) Start() error {
 			return fmt.Errorf("listen tls %s: %w", listenAddr, err)
 		}
 		s.tcpLn = ln
-		// If port 0 was requested (e.g. tests), bind QUIC to the exact same resolved port!
-		listenAddr = ln.Addr().String()
+		// Preserve original host wildcard (e.g. ":83") unless ephemeral port 0 was requested.
+		if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil && (port == "0" || port == "") {
+			_, boundPort, _ := net.SplitHostPort(ln.Addr().String())
+			quicAddr = net.JoinHostPort(host, boundPort)
+		}
 	}
 
 	if s.cfg.UDPEnabled() {
@@ -135,14 +139,21 @@ func (s *Server) Start() error {
 			Certificates: []tls.Certificate{s.tlsCert},
 			NextProtos:   []string{"h3", "whynet"},
 		}
-		qln, err := quic.ListenAddr(listenAddr, qTLS, transport.DefaultQUICConfig())
+		qln, err := quic.ListenAddr(quicAddr, qTLS, transport.DefaultQUICConfig())
 		if err != nil {
-			if s.tcpLn != nil {
-				_ = s.tcpLn.Close()
+			// Fallback to explicit IPv4 wildcard on IPv4-only / restricted LXC kernels.
+			if host, port, splitErr := net.SplitHostPort(quicAddr); splitErr == nil && (host == "" || host == "::") {
+				qln, err = quic.ListenAddr("0.0.0.0:"+port, qTLS, transport.DefaultQUICConfig())
 			}
-			return fmt.Errorf("listen quic %s: %w", listenAddr, err)
 		}
-		s.quicLn = qln
+		if err != nil {
+			if s.tcpLn == nil {
+				return fmt.Errorf("listen quic %s: %w", quicAddr, err)
+			}
+			s.logger.Printf("[whynet-server] WARN: QUIC/UDP listener on %s unavailable (%v); running in TLS 1.3 TCP mode", quicAddr, err)
+		} else {
+			s.quicLn = qln
+		}
 	}
 
 	if s.tcpLn != nil {
@@ -154,7 +165,7 @@ func (s *Server) Start() error {
 	go s.reapSessionsLoop()
 
 	s.logger.Printf("[whynet-server] listening on %s (TLS=%v, UDP/QUIC=%v, default_mode=%s)",
-		s.Addr(), s.cfg.TLSEnabled(), s.cfg.UDPEnabled(), s.cfg.Mode)
+		s.Addr(), s.tcpLn != nil, s.quicLn != nil, s.cfg.Mode)
 	return nil
 }
 
@@ -293,6 +304,7 @@ func (s *Server) handleTLSConn(conn net.Conn) {
 	copy(sessID[:], sessBytes)
 
 	if !proto.VerifyAuthDigest(s.cfg.Token, sessID, authBytes, time.Now()) {
+		s.logger.Printf("[whynet-server] WARN: TLS auth failed from %s (token mismatch or >24h clock skew)", conn.RemoteAddr())
 		s.serveMasquerade(conn, req)
 		return
 	}
@@ -370,7 +382,20 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	}
 
 	hello, err := proto.DecodeHello(f.Payload)
-	if err != nil || !proto.VerifyAuthDigest(s.cfg.Token, hello.SessionID, hello.AuthDigest[:], time.Now()) {
+	if err != nil {
+		_ = qconn.CloseWithError(3, "invalid hello payload")
+		return
+	}
+	expectedBucketDigest := proto.AuthDigest(s.cfg.Token, hello.SessionID, hello.TimeBucket)
+	curBucket := proto.CurrentAuthBucket(time.Now())
+	skew := hello.TimeBucket - curBucket
+	if skew < 0 {
+		skew = -skew
+	}
+	quicAuthed := (skew <= proto.AuthMaxSkewBuckets && expectedBucketDigest == hello.AuthDigest) ||
+		proto.VerifyAuthDigest(s.cfg.Token, hello.SessionID, hello.AuthDigest[:], time.Now())
+	if !quicAuthed {
+		s.logger.Printf("[whynet-server] WARN: QUIC auth failed from %s (token mismatch or >24h clock skew)", qconn.RemoteAddr())
 		_ = qconn.CloseWithError(3, "unauthorized")
 		return
 	}
