@@ -50,6 +50,8 @@ yy add whynet 22005 32005 >/dev/null
 [[ -f /etc/init.d/why666-whynet && -x /etc/init.d/why666-whynet ]] || fail "OpenRC /etc/init.d/why666-whynet missing"
 ! grep -q 'supervisor=supervise-daemon' /etc/init.d/why666-whynet || fail "OpenRC why666-whynet must not combine supervise-daemon with command_background"
 yy whynet url | grep -q ':32005?' || fail "Alpine NAT external port 32005 not reflected in whynet:// URL"
+yy whynet host 198.51.100.88 >/dev/null
+yy whynet url | grep -q '@198.51.100.88:32005?' || fail "Alpine ext_host 198.51.100.88 not reflected in whynet:// URL"
 yy whynet status | grep -q 'running' || fail "WhyNet not running on Alpine"
 yy whynet del >/dev/null
 pass "Alpine OpenRC WhyNet daemon + NAT external port verified"

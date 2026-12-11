@@ -7,6 +7,7 @@ description: Use this skill to automatically install, configure, diagnose, and m
 
 - Repository: https://github.com/whypuss/why666
 - Interactive Docs: https://whycat666.pages.dev/
+- Android Client APK (NekoBox WhyNet): https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest
 
 `why666` is a high-efficiency multi-config `sing-box` (>= 1.14) management script built with first-class non-interactive CLI flags, Cloudflare Argo tunnel automation, and structured JSON output for AI Agents.
 
@@ -59,7 +60,7 @@ Comma-separated specs. Each spec is `protocol` or `protocol:arg1:arg2:...` (`aut
 
 | Alias | Protocol | Positional Args (`:` separated in `--protocols`, space separated in `why666 add`) | Notes |
 |---|---|---|---|
-| `whynet` / `wn` | WhyNet (自研 TLS+UDP 混合加速) | `[port] [mode:hybrid\|race\|udp\|tls] [sni] [token]` | 同端口 TLS 1.3 + QUIC/UDP 双通道混合加速，免域名 |
+| `whynet` / `wn` | WhyNet (自研 TLS+UDP 混合加速) | `[port] [mode_or_ext_port] [sni_or_ext_port] [token]` | 同端口 TLS 1.3 + QUIC/UDP 双通道混合加速，免域名，支持 NAT 外部端口 |
 | `anytls` | AnyTLS | `[port] [password] [domain]` | Default protocol; self-signed without domain, ACME with domain |
 | `reality` / `r` | VLESS-REALITY (Vision) | `[port] [uuid] [sni]` | Zero cert warning, no domain needed |
 | `hy2` / `hy` | Hysteria2 | `[port] [password]` | UDP/QUIC, self-signed TLS + `pinSHA256` |
@@ -83,7 +84,9 @@ why666 ai deploy --protocols "snell:20006,hy2:20443" --json
 
 # Deploy or manage WhyNet (dual-plane TLS 1.3 + QUIC/UDP hybrid protocol)
 why666 add whynet [port|auto] [hybrid|race|udp|tls]
-why666 whynet info | url | client | mode hybrid | port auto | bench | del
+why666 add whynet 82 11882               # NAT VPS: listen on 82, advertise external port 11882
+why666 whynet host <ingress_ip_or_domain> # Override ingress host when NAT ingress != egress IP
+why666 whynet info | url | client | doctor | mode hybrid | port auto | nat 11882 | bench | del
 
 # Enable or reconfigure Cloudflare Argo tunnel
 why666 argo quick vmess auto http2
@@ -115,7 +118,7 @@ why666 bbr
   "ok": true,
   "meta": {
     "tool": "why666",
-    "script_version": "v1.0.0",
+    "script_version": "v1.2.2",
     "sing_box_version": "1.14.4",
     "server_ip": "1.2.3.4",
     "arch": "amd64",

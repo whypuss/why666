@@ -6,6 +6,7 @@
 - Full AI Skill Specification: https://raw.githubusercontent.com/whypuss/why666/main/SKILL.md
 - One-Click Installer: https://raw.githubusercontent.com/whypuss/why666/main/install.sh
 - Documentation & Interactive Command Builder (Cloudflare Pages): https://whycat666.pages.dev/
+- Android Client APK (NekoBoxForAndroid + Native WhyNet): https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest
 - GitHub Pages Mirror: https://whypuss.github.io/why666/
 
 ## Quick AI One-Line Deploy (Zero Prompts, JSON Output)
@@ -17,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/whypuss/why666/main/install.
 
 ## Supported Highlights
 - **Core**: Official SagerNet/sing-box (>= 1.14.4), multi-config directory `/etc/why666/conf/*.json`
-- **WhyNet (Custom Hybrid Protocol)**: Dual-plane TLS 1.3 (TCP) + QUIC (UDP) on the same port (`why666 add whynet` / `--whynet`), supporting `hybrid`, `race`, `udp`, and `tls` modes with per-stream reordering/deduplication, anti-probing masquerade, and built-in SOCKS5/HTTP client (`whynet://` URI).
+- **WhyNet (Custom Hybrid Protocol)**: Dual-plane TLS 1.3 (TCP) + QUIC (UDP) on the same port (`why666 add whynet` / `--whynet`), supporting `hybrid`, `race`, `udp`, and `tls` modes with per-stream reordering/deduplication, NAT external port (`why666 add whynet <port> <ext_port>`), custom ingress host (`why666 whynet host <ip>`), built-in handshake self-check (`why666 whynet doctor`), anti-probing masquerade, built-in SOCKS5/HTTP client (`whynet://` URI), and Android client APK (`whypuss/NekoBoxForAndroid-WhyNet`).
 - **Modern Protocols**: NaiveProxy (`naive` / `native`, H2 + H3/QUIC, built-in ACME), Snell v5/v6 (`snell`, traffic shaping mode), AnyTLS-REALITY (`anyreality`), VLESS-WS (`vless-ws`)
 - **Standard Protocols**: VLESS-REALITY, VLESS-HTTP2-REALITY, Hysteria2, TUIC, AnyTLS, Trojan, Shadowsocks 2022, VMess/VLESS/Trojan + WS/H2/HTTPUpgrade + Caddy Auto-TLS, Socks5, Direct
 - **CF Argo**: `why666 argo quick` (zero-domain temporary tunnel) & `why666 argo fixed <domain> <token>` (persistent tunnel), HTTP2/QUIC switchable

@@ -910,7 +910,7 @@
   <div class="topbar-inner">
     <a class="brand" href="#quickstart">
       <span>why666</span>
-      <span class="brand-badge">v1.2.1</span>
+      <span class="brand-badge">v1.2.2</span>
     </a>
     <div class="search-wrap">
       <input id="globalSearch" type="search" placeholder="搜尋協議或指令，如 snell / naive / argo / passwd" autocomplete="off" />
@@ -1218,7 +1218,7 @@
     </section>
 
     <footer>
-      why666 v1.2.1 · <a href="https://github.com/whypuss/why666" target="_blank" rel="noopener noreferrer">https://github.com/whypuss/why666</a> · Deployed on Cloudflare Pages
+      why666 v1.2.2 · <a href="https://github.com/whypuss/why666" target="_blank" rel="noopener noreferrer">https://github.com/whypuss/why666</a> · Deployed on Cloudflare Pages
     </footer>
   </main>
 </div>
@@ -1315,17 +1315,17 @@
       aliases: 'whynet / wn / why',
       cat: 'nodomain',
       badges: [['自研協議', 'ok'], ['TLS + UDP 同埠混合加速', 'warn']],
-      syntax: 'yy add whynet [port] [mode:hybrid|race|udp|tls] [sni]',
-      note: 'why666 自研雙通道混合加速協議：同端口同時監聽 TLS 1.3 (TCP) 與 QUIC (UDP)，支援智能動態分流疊加 (hybrid)、雙路冗餘競速 (race)、UDP 優先自動回落 TLS (udp) 與純 TLS (tls)，內建主動探測偽裝與原生 UDP 轉發。',
+      syntax: 'yy add whynet [port] [mode|ext_port] [sni|ext_port]',
+      note: 'why666 自研雙通道混合加速協議：同端口同時監聽 TLS 1.3 (TCP) 與 QUIC (UDP)，支援智能動態分流疊加 (hybrid)、雙路冗餘競速 (race)、UDP 優先自動回落 TLS (udp) 與純 TLS (tls)，原生支援 NAT 外部端口與自訂入口 IP，並提供 Android 專用客戶端 (github.com/whypuss/NekoBoxForAndroid-WhyNet)。',
       fields: [
-        { key: 'port', label: '同埠 TCP+UDP [port]', placeholder: '留空隨機' },
-        { key: 'mode', label: '加速模式 [mode]', placeholder: 'hybrid / race / udp / tls (預設 hybrid)' },
+        { key: 'port', label: '本機同埠 TCP+UDP [port]', placeholder: '留空隨機，如 8443' },
+        { key: 'mode', label: '加速模式或 NAT 外部埠 [mode]', placeholder: 'hybrid / race / udp / tls 或外部埠號' },
         { key: 'sni', label: '偽裝 SNI [sni]', placeholder: '留空隨機，例如 www.cloudflare.com' }
       ],
       examples: [
         { desc: '一鍵建立 WhyNet 混合加速節點', cmd: 'yy add whynet' },
-        { desc: '指定端口與雙路競速模式', cmd: 'yy whynet add 8443 race www.cloudflare.com' },
-        { desc: '切換加速模式或匯出客戶端設定', cmd: 'yy whynet mode hybrid && yy whynet client' }
+        { desc: 'NAT VPS 模式 (機內 82 / 外部 11882) 與自檢', cmd: 'yy add whynet 82 11882 && yy whynet doctor' },
+        { desc: '自訂入口 IP 與切換加速模式', cmd: 'yy whynet host 1.2.3.4 && yy whynet mode hybrid' }
       ]
     },
     {

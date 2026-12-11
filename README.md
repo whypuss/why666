@@ -4,13 +4,14 @@
 
 - **GitHub 仓库**：https://github.com/whypuss/why666
 - **在线完整使用说明书与指令生成器**：https://whycat666.pages.dev/
+- **Android 专用客户端 APK (NekoBox WhyNet)**：https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest
 
 **核心特性：**
 - **极速多配置并行架构**：基于 `/etc/why666/conf/*.json` 独立多配置管理，秒级增删改查、Caddy 自动 TLS、完整兼容 `systemd` 与 `OpenRC`（Ubuntu / Debian / CentOS / Rocky / SUSE / Alpine，`amd64` / `arm64`），提供主命令 `why666` 与短命令 `yy`。
 - **自研 WhyNet 混合加速协议（TLS 1.3 + QUIC/UDP 同端口双通道）**：
   - 同一端口同时承载 **TLS 1.3 (TCP + HTTP/1.1 Upgrade 伪装)** 与 **QUIC (UDP + RFC 9221 Datagrams)**，统一 16 字节 `SessionID` 绑定与乱序重排/去重引擎；
   - 支持 4 种加速模式：`hybrid`（RTT/负载加权动态分流 + 小包双路竞速 + 零丢包故障转移）、`race`（双路冗余极速模式）、`udp`（QUIC 优先 + TLS 自动回落）、`tls`（纯 TLS 1.3）；
-  - 单二进制自带服务端 + 客户端（内置本地 SOCKS5 TCP/UDP + HTTP 代理 + `whynet bench` 压测），一键安装命令 `why666 add whynet` / `why666 whynet`。
+  - 单二进制自带服务端 + 客户端（内置本地 SOCKS5 TCP/UDP + HTTP 代理 + `whynet check` 双通道握手自检 + `whynet bench` 压测），原生支持 NAT VPS 外部端口映射（`ext_port`）与自定义入口 IP/域名（`ext_host`），并提供基于 `NekoBoxForAndroid` 原生 `libcore` 的 [Android 客户端 APK](https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest)。
 - **现代代理协议全栈原生支持**（由官方 `sing-box >= 1.14` 单核心驱动）：
   - **NaiveProxy**（支持 `naive` / `native` / `nv` 别名，TCP HTTP/2 + UDP HTTP/3 QUIC BBR，支持 sing-box 1.14 内置 ACME 自动签发或本地证书，输出 V2rayN/Karing/Nekobox/Shadowrocket 四种分享链接）
   - **Snell v6 / v5**（原生支持 Snell v6 流量整形 `default` / `unshaped` / `unsafe-raw`，同步输出 Nekobox/sing-box 链接、Shadowrocket 链接与 Surge 配置行）
@@ -83,7 +84,10 @@ WHY666_PROTOCOLS="reality,hy2,snell" WHY666_ARGO="quick" WHY666_BBR=1 WHY666_JSO
 ```bash
 why666                           # 打开交互主菜单 (短命令: yy)
 why666 add whynet                # 一键安装自研 WhyNet 混合加速协议 (TLS 1.3 + QUIC/UDP 同端口)
-why666 whynet                    # 打开 WhyNet 交互管理菜单 (支持 mode/port/client/bench/info/del)
+why666 add whynet 82 11882       # NAT VPS 模式: 本机监听 82, 分享链接自动输出外部转发端口 11882
+why666 whynet host 1.2.3.4       # 设置自定义入口 IP / 域名 (适用 NAT 入口≠出口 或局域网服务器)
+why666 whynet doctor             # WhyNet 全链路自检诊断 (进程 + 端口 + 本机 TLS/QUIC 握手测试)
+why666 whynet                    # 打开 WhyNet 交互管理菜单 (支持 mode/port/nat/host/doctor/bench/del)
 why666 add reality               # 一键添加 VLESS-REALITY
 why666 add hy2                   # 一键添加 Hysteria2
 why666 add tuic                  # 一键添加 TUIC v5

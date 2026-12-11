@@ -153,6 +153,7 @@ whynet_build_info() {
     whynet_client_cmd=""
     whynet_cur_port=""
     whynet_cur_ext_port=""
+    whynet_cur_ext_host=""
     whynet_cur_share_port=""
     whynet_cur_mode=""
     whynet_cur_sni=""
@@ -179,9 +180,11 @@ whynet_build_info() {
     whynet_cur_token=$(jq -r '.token // empty' "$is_whynet_conf")
     whynet_cur_up=$(jq -r '.up_mbps // 0' "$is_whynet_conf")
     whynet_cur_down=$(jq -r '.down_mbps // 0' "$is_whynet_conf")
+    whynet_cur_ext_host=$(jq -r '.ext_host // empty' "$is_whynet_conf")
     whynet_cur_pin=$(whynet_cert_pin)
 
     local host_ip=$ip
+    [[ $whynet_cur_ext_host ]] && host_ip=$whynet_cur_ext_host
     local fmt_host=$host_ip
     [[ $host_ip == *:* ]] && fmt_host="[$host_ip]"
     whynet_cur_addr=$host_ip
@@ -268,11 +271,15 @@ whynet_setup() {
         want_token=$(jq -r '.token' <<<"$kg_json")
     fi
 
+    local prev_ext_host=""
+    [[ -f $is_whynet_conf ]] && prev_ext_host=$(jq -r '.ext_host // empty' "$is_whynet_conf" 2>/dev/null)
+
     (
         umask 077
         jq -n \
             --arg listen ":${want_port}" \
             --argjson ext_port "$want_ext_port" \
+            --arg ext_host "$prev_ext_host" \
             --arg token "$want_token" \
             --arg cert "$is_whynet_cert" \
             --arg key "$is_whynet_key" \
@@ -283,6 +290,7 @@ whynet_setup() {
             '{
                 listen: $listen,
                 ext_port: $ext_port,
+                ext_host: $ext_host,
                 token: $token,
                 cert: $cert,
                 key: $key,
@@ -433,6 +441,20 @@ whynet_set_nat_port() {
     [[ ! $is_quiet ]] && whynet_info
 }
 
+whynet_set_ext_host() {
+    [[ ! -f $is_whynet_conf ]] && err "尚未配置 WhyNet 协议."
+    local ext_h=${1:-}
+    [[ $ext_h == "auto" || $ext_h == "0" || $ext_h == "clear" ]] && ext_h=""
+    (umask 077 && jq --arg eh "$ext_h" '.ext_host = $eh' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+    chmod 600 "$is_whynet_conf"
+    if [[ $ext_h ]]; then
+        msg "\n已设置自定义连接入口地址 (ext_host): $(_green "$ext_h")\n"
+    else
+        msg "\n已清除自定义入口地址, 恢复自动检测服务器公网 IP.\n"
+    fi
+    [[ ! $is_quiet ]] && whynet_info
+}
+
 whynet_doctor() {
     msg "\n============== WhyNet 全链路自检诊断 (doctor) =============="
     msg "1) 系统时间 (UTC): $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
@@ -508,6 +530,7 @@ whynet_menu() {
         "切换加速模式 (hybrid / race / udp / tls)"
         "更换端口 (随机或指定本机端口)"
         "设置 NAT VPS 外部转发端口"
+        "设置自定义入口 IP / 域名 (适用 NAT 入口≠出口 或局域网)"
         "全链路自检与故障诊断 (whynet doctor)"
         "运行本地回环压测 (whynet bench)"
         "重启 WhyNet 服务"
@@ -529,18 +552,22 @@ whynet_menu() {
         ask string _wep "请输入 NAT 外部映射端口 (填 0 取消外部映射): "
         whynet_set_nat_port "${_wep:-0}"
         ;;
-    7) whynet_doctor ;;
-    8)
+    7)
+        ask string _weh "请输入自定义连接入口 IP 或域名 (填 auto 恢复自动获取): "
+        whynet_set_ext_host "${_weh:-auto}"
+        ;;
+    8) whynet_doctor ;;
+    9)
         whynet_ensure_bin
         "$is_whynet_bin" bench --mb 4
         ;;
-    9)
+    10)
         whynet_stop_existing
         whynet_start_and_verify
         whynet_info
         ;;
-    10) update whynet ;;
-    11) whynet_del ;;
+    11) update whynet ;;
+    12) whynet_del ;;
     esac
 }
 
@@ -580,6 +607,9 @@ whynet_main() {
     nat | ext | extport)
         whynet_set_nat_port "${2:-0}"
         ;;
+    host | exthost | addr)
+        whynet_set_ext_host "${2:-auto}"
+        ;;
     check | doctor | diag)
         whynet_doctor
         ;;
@@ -617,7 +647,7 @@ whynet_main() {
         whynet_del
         ;;
     *)
-        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|nat|doctor|bench|status|restart|log|update|del]"
+        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|nat|host|doctor|bench|status|restart|log|update|del]"
         ;;
     esac
 }
