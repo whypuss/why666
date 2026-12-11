@@ -14,10 +14,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
 	"github.com/whypuss/why666/whynet/pkg/proto"
 	"github.com/whypuss/why666/whynet/pkg/transport"
 )
+
+var relayCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
 
 // Server runs WhyNet v2.1 (WhyTLS Ghost-TCP + WhyUDP) dual-plane listeners:
 //   - WhyTLS (TCP): Zero-SNI Ghost Gate (32B ClientHello SessionID HMAC + anti-replay).
@@ -487,7 +494,7 @@ func (s *Server) spliceToMasquerade(clientConn net.Conn, initialBytes []byte, ta
 // pipelined binary TypeHello frame (no HTTP POST/200 OK round-trip!) and attaches it to
 // the session's dynamic 1..4 parallel WhyTLS connection pool.
 func (s *Server) handleWhyTLS(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(conn, 128*1024)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	f, err := proto.ReadFrame(br)
 	_ = conn.SetReadDeadline(time.Time{})
@@ -595,9 +602,87 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		return
 	}
 
+	// Upgrade QUIC connection congestion controller to Aggressive BBRv2 (default)
+	// or Hysteria2 Brutal when an explicit Mbps target is set!
+	paceMbps := s.cfg.UpMbps
+	if hello.DownMbps > 0 && (paceMbps == 0 || hello.DownMbps < paceMbps) {
+		paceMbps = hello.DownMbps
+	}
+	transport.ApplyWhyUDPCongestion(qconn, paceMbps)
+
 	ss := s.getOrCreateSession(hello.SessionID, hello.Mode, hello.DownMbps)
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
 	ss.sess.AttachLane(lane)
+
+	// Accept unlimited dedicated native QUIC streams (zero single-stream HoL, Hy2-class speed).
+	go s.acceptNativeQUICStreams(qconn, lane)
+}
+
+func (s *Server) acceptNativeQUICStreams(qconn *quic.Conn, lane *transport.Lane) {
+	for {
+		stream, err := qconn.AcceptStream(s.ctx)
+		if err != nil {
+			return
+		}
+		go s.handleNativeQUICStream(stream, lane)
+	}
+}
+
+func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lane) {
+	defer func() {
+		stream.CancelRead(0)
+		_ = stream.Close()
+	}()
+
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	targetAddr, err := proto.ReadNativeOpenTCP(stream)
+	_ = stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+
+	remote, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if err != nil {
+		_ = proto.WriteNativeOpenAck(stream, err, 0)
+		return
+	}
+	defer remote.Close()
+
+	ackPad := 32 + proto.RandIntn(65)
+	if err := proto.WriteNativeOpenAck(stream, nil, ackPad); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Target (pooled 64KB zero-framing copy)
+	go func() {
+		defer wg.Done()
+		bp := relayCopyPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(remote, stream, *bp)
+		relayCopyPool.Put(bp)
+		if n > 0 {
+			lane.RecordNativeBytes(0, uint64(n))
+		}
+		if tc, ok := remote.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+
+	// Target -> Client (pooled 64KB zero-framing copy)
+	go func() {
+		defer wg.Done()
+		bp := relayCopyPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(stream, remote, *bp)
+		relayCopyPool.Put(bp)
+		if n > 0 {
+			lane.RecordNativeBytes(uint64(n), 0)
+		}
+		_ = stream.Close()
+	}()
+
+	wg.Wait()
 }
 
 func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAddr string) {
@@ -614,7 +699,9 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(remote, st)
+		bp := relayCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(remote, st, *bp)
+		relayCopyPool.Put(bp)
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -622,7 +709,9 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(st, remote)
+		bp := relayCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(st, remote, *bp)
+		relayCopyPool.Put(bp)
 		_ = st.CloseWrite()
 	}()
 

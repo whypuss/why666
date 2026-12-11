@@ -444,20 +444,20 @@ func (s *StealthPacketConn) keystreamBlock(salt [8]byte, blockIdx uint32) [32]by
 }
 
 func (s *StealthPacketConn) computePacketTag(hdrByte byte, salt [8]byte, encLen uint16, maskedHead []byte, totalLen int) [8]byte {
-	h := sha256.New()
-	h.Write(s.key[:])
-	var meta [14]byte
-	meta[0] = 'M'
-	meta[1] = hdrByte
-	copy(meta[2:10], salt[:])
-	binary.BigEndian.PutUint16(meta[10:12], encLen)
-	binary.BigEndian.PutUint16(meta[12:14], uint16(totalLen))
-	h.Write(meta[:])
-	if len(maskedHead) > 48 {
-		maskedHead = maskedHead[:48]
+	// Zero-allocation stack-array MAC (eliminates sha256.New() heap alloc on every UDP packet!).
+	var in [32 + 14 + 48]byte
+	copy(in[0:32], s.key[:])
+	in[32] = 'M'
+	in[33] = hdrByte
+	copy(in[34:42], salt[:])
+	binary.BigEndian.PutUint16(in[42:44], encLen)
+	binary.BigEndian.PutUint16(in[44:46], uint16(totalLen))
+	headLen := len(maskedHead)
+	if headLen > 48 {
+		headLen = 48
 	}
-	h.Write(maskedHead)
-	sum := h.Sum(nil)
+	copy(in[46:46+headLen], maskedHead[:headLen])
+	sum := sha256.Sum256(in[:46+headLen])
 	var tag [8]byte
 	copy(tag[:], sum[:8])
 	return tag

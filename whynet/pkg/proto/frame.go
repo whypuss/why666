@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -116,7 +117,14 @@ type Frame struct {
 	Payload  []byte
 }
 
-// WriteFrame writes a frame in big-endian format to w.
+var frameWritePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, HeaderSize+64*1024+512)
+		return &b
+	},
+}
+
+// WriteFrame writes a frame in big-endian format to w using a pooled buffer (zero-alloc for <=64KB).
 func WriteFrame(w io.Writer, f *Frame) error {
 	if len(f.Payload) > MaxPayloadSize {
 		return fmt.Errorf("frame payload %d exceeds max %d", len(f.Payload), MaxPayloadSize)
@@ -125,19 +133,27 @@ func WriteFrame(w io.Writer, f *Frame) error {
 	if ver == 0 {
 		ver = Version2
 	}
-	var hdr [HeaderSize]byte
-	hdr[0] = ver
-	hdr[1] = f.Type
-	hdr[2] = f.Flags
-	binary.BigEndian.PutUint32(hdr[3:7], f.StreamID)
-	binary.BigEndian.PutUint32(hdr[7:11], f.Seq)
-	binary.BigEndian.PutUint32(hdr[11:15], uint32(len(f.Payload)))
-
-	// Single write reduces syscalls and avoids split writes over TLS/QUIC.
-	buf := make([]byte, HeaderSize+len(f.Payload))
-	copy(buf[:HeaderSize], hdr[:])
+	total := HeaderSize + len(f.Payload)
+	var buf []byte
+	var poolPtr *[]byte
+	if total <= HeaderSize+64*1024+512 {
+		poolPtr = frameWritePool.Get().(*[]byte)
+		buf = (*poolPtr)[:total]
+	} else {
+		buf = make([]byte, total)
+	}
+	buf[0] = ver
+	buf[1] = f.Type
+	buf[2] = f.Flags
+	binary.BigEndian.PutUint32(buf[3:7], f.StreamID)
+	binary.BigEndian.PutUint32(buf[7:11], f.Seq)
+	binary.BigEndian.PutUint32(buf[11:15], uint32(len(f.Payload)))
 	copy(buf[HeaderSize:], f.Payload)
+
 	_, err := w.Write(buf)
+	if poolPtr != nil {
+		frameWritePool.Put(poolPtr)
+	}
 	return err
 }
 
@@ -369,4 +385,123 @@ func DecodeUDPPacket(b []byte) (assocID uint32, addr string, data []byte, err er
 	}
 	data = b[4+n:]
 	return assocID, addr, data, nil
+}
+
+// --- WhyUDP Native Multi-Stream Zero-Framing Handshake Helpers ---
+// Each TCP proxy connection over WhyUDP opens its own native QUIC stream,
+// sends this compact randomly-padded header once, and then relays raw bytes with
+// zero per-chunk framing, zero writeMu contention, and zero single-stream HoL blocking!
+
+func WriteNativeOpenTCP(w io.Writer, targetAddr string, padLen int) error {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	buf := make([]byte, 6+len(enc)+padLen)
+	buf[0] = Version2
+	buf[1] = TypeOpenTCP
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(enc)))
+	copy(buf[4:4+len(enc)], enc)
+	binary.BigEndian.PutUint16(buf[4+len(enc):6+len(enc)], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[6+len(enc):])
+	}
+	_, err = w.Write(buf)
+	return err
+}
+
+func ReadNativeOpenTCP(r io.Reader) (string, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return "", err
+	}
+	if hdr[0] != Version2 || hdr[1] != TypeOpenTCP {
+		return "", fmt.Errorf("invalid native stream header: v=0x%02x t=0x%02x", hdr[0], hdr[1])
+	}
+	addrLen := int(binary.BigEndian.Uint16(hdr[2:4]))
+	if addrLen < 6 || addrLen > 300 {
+		return "", fmt.Errorf("invalid native open addr length: %d", addrLen)
+	}
+	ab := make([]byte, addrLen+2)
+	if _, err := io.ReadFull(r, ab); err != nil {
+		return "", err
+	}
+	addr, _, err := DecodeAddr(ab[:addrLen])
+	if err != nil {
+		return "", err
+	}
+	padLen := int(binary.BigEndian.Uint16(ab[addrLen : addrLen+2]))
+	if padLen > 512 {
+		return "", fmt.Errorf("invalid native open pad length: %d", padLen)
+	}
+	if padLen > 0 {
+		var discard [512]byte
+		if _, err := io.ReadFull(r, discard[:padLen]); err != nil {
+			return "", err
+		}
+	}
+	return addr, nil
+}
+
+func WriteNativeOpenAck(w io.Writer, dialErr error, padLen int) error {
+	if dialErr != nil {
+		msg := dialErr.Error()
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		buf := make([]byte, 3+len(msg))
+		buf[0] = 1
+		binary.BigEndian.PutUint16(buf[1:3], uint16(len(msg)))
+		copy(buf[3:], msg)
+		_, err := w.Write(buf)
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	buf := make([]byte, 3+padLen)
+	buf[0] = 0
+	binary.BigEndian.PutUint16(buf[1:3], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[3:])
+	}
+	_, err := w.Write(buf)
+	return err
+}
+
+func ReadNativeOpenAck(r io.Reader) error {
+	var hdr [3]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[1:3]))
+	if hdr[0] != 0 {
+		if n > 512 {
+			return errors.New("remote open failed")
+		}
+		msg := make([]byte, n)
+		if n > 0 {
+			_, _ = io.ReadFull(r, msg)
+		}
+		return errors.New(string(msg))
+	}
+	if n > 512 {
+		return fmt.Errorf("invalid native ack pad length: %d", n)
+	}
+	if n > 0 {
+		var discard [512]byte
+		if _, err := io.ReadFull(r, discard[:n]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

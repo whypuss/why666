@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	Version   = "v2.1.0"
+	Version   = "v2.2.0"
 	GitCommit = "dev"
 )
 
@@ -328,7 +328,7 @@ func runBench(args []string) {
 		cancel()
 
 		start := time.Now()
-		st, err := cli.Session().OpenTCP(context.Background(), echoLn.Addr().String())
+		st, err := cli.Session().OpenTCPConn(context.Background(), echoLn.Addr().String())
 		if err != nil {
 			log.Fatalf("open(%s): %v", mode, err)
 		}
@@ -348,7 +348,10 @@ func runBench(args []string) {
 		}
 
 		tlsSt, udpSt := cli.Session().LaneSnapshot()
-		dups, ooo := st.ReorderStats()
+		var dups, ooo uint64
+		if rs, ok := st.(interface{ ReorderStats() (uint64, uint64) }); ok {
+			dups, ooo = rs.ReorderStats()
+		}
 		mbps := (float64(len(payload)*2) * 8.0) / elapsed.Seconds() / 1_000_000.0
 		fmt.Printf("  %-7s | %7.1f Mbps | %6.1f ms | TLS_Tx=%6.1f KB | UDP_Tx=%6.1f KB | OOO=%d Dup=%d | PASS\n",
 			mode, mbps, float64(elapsed.Microseconds())/1000.0,

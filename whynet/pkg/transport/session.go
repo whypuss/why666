@@ -7,23 +7,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/quic-go"
 	"github.com/whypuss/why666/whynet/pkg/proto"
 )
 
 const (
-	// MaxTLSPoolSize caps the number of concurrent parallel WhyTLS connections per session.
-	MaxTLSPoolSize = 4
+	// MaxTLSPoolSize caps the parallel WhyTLS warm connection pool (1-to-1 stream isolation
+	// up to 8 concurrent streams, eliminating cross-stream TCP-over-TCP HoL like AnyTLS).
+	MaxTLSPoolSize = 8
 
-	// StreamChunkSize is the maximum payload size per DATA frame during stream Write.
-	StreamChunkSize = 32 * 1024
+	// StreamChunkSize is aligned to EXACTLY one 16,384-byte TLS 1.3 plaintext record
+	// minus our 15-byte frame header (15 + 16369 = 16384 bytes), eliminating runt tail
+	// TLS records and minimizing mux queueing latency on high-RTT links!
+	StreamChunkSize = 16384 - proto.HeaderSize
 
 	// MaxQUICDatagramPayload caps raw datagram writes before falling back to framed UDP_DATA.
 	MaxQUICDatagramPayload = 1150
 )
+
+// ProxyConn is a full-duplex proxied TCP stream (either a native WhyUDP QUIC stream
+// or a multiplexed WhyTLS stream) supporting clean TCP half-close via CloseWrite.
+type ProxyConn interface {
+	net.Conn
+	CloseWrite() error
+}
 
 var (
 	ErrNoHealthyLane = errors.New("no healthy transport lane available")
@@ -61,6 +73,8 @@ type Session struct {
 	streamMu     sync.RWMutex
 	streams      map[uint32]*Stream
 	nextStreamID atomic.Uint32
+	activeNative atomic.Int32
+	hybridRR     atomic.Uint64
 
 	onOpenTCP OpenTCPHandler
 	onUDPData UDPDataHandler
@@ -175,16 +189,17 @@ func (s *Session) TLSLaneCount() int {
 	return n
 }
 
-// ActiveStreamCount returns the number of open multiplexed streams.
+// ActiveStreamCount returns the number of open multiplexed + native QUIC streams.
 func (s *Session) ActiveStreamCount() int {
 	s.streamMu.RLock()
 	n := len(s.streams)
 	s.streamMu.RUnlock()
-	return n
+	return n + int(s.activeNative.Load())
 }
 
-// bestTLSLaneLocked returns the best-scoring healthy WhyTLS lane (breaking ties round-robin
-// so concurrent streams fan out across the entire parallel WhyTLS pool!).
+// pickBestTLSLaneLocked selects the least-loaded healthy WhyTLS lane from the warm pool:
+// prefers idle lanes (ActiveStreams == 0) for true 1-to-1 stream isolation (eliminating
+// cross-stream TCP-over-TCP HoL like AnyTLS), breaking ties by lowest RTT/in-flight score.
 func (s *Session) pickBestTLSLaneLocked() *Lane {
 	var healthy []*Lane
 	for _, l := range s.tlsLanes {
@@ -198,14 +213,17 @@ func (s *Session) pickBestTLSLaneLocked() *Lane {
 	if len(healthy) == 1 {
 		return healthy[0]
 	}
-	// Start from round-robin offset and pick the lane with lowest in-flight/RTT score.
 	start := int(s.tlsRR.Add(1) % uint64(len(healthy)))
 	best := healthy[start]
+	bestLoad := best.ActiveStreams()
 	bestScore := best.Score()
 	for i := 1; i < len(healthy); i++ {
 		cand := healthy[(start+i)%len(healthy)]
-		if sc := cand.Score(); sc < bestScore {
+		load := cand.ActiveStreams()
+		sc := cand.Score()
+		if load < bestLoad || (load == bestLoad && sc < bestScore) {
 			best = cand
+			bestLoad = load
 			bestScore = sc
 		}
 	}
@@ -381,7 +399,170 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// OpenTCP opens a new multiplexed TCP stream over WhyTLS Pool / WhyUDP.
+// OpenTCPConn opens a high-speed proxied TCP connection using WhyNet v2.2 Turbo:
+//   - WhyUDP (BBRv2 / Brutal): opens an independent native QUIC stream with zero
+//     single-stream HoL blocking, zero per-chunk framing, and zero writeMu contention.
+//   - WhyTLS (TCP): opens a multiplexed stream on the 1..4 parallel BBR TLS pool with
+//     dynamic per-session anti-TLS-in-TLS padding and 128KB record coalescing.
+//   - Hybrid 2.0: UDP-priority for single flows, 70/30 WhyUDP+WhyTLS dual-plane
+//     aggregation under multi-stream concurrency, automatic slow-UDP melt-breaker,
+//     and 0ms bidirectional failover if either plane drops!
+func (s *Session) OpenTCPConn(ctx context.Context, targetAddr string) (ProxyConn, error) {
+	if s.closed.Load() {
+		return nil, ErrSessionClosed
+	}
+	if s.Mode == proto.ModeRace {
+		return s.OpenTCP(ctx, targetAddr)
+	}
+
+	s.laneMu.RLock()
+	tl := s.pickBestTLSLaneLocked()
+	ul := s.udpLane
+	s.laneMu.RUnlock()
+
+	tlsOK := tl.IsHealthy()
+	udpOK := ul.IsHealthy() && ul.QUICConn() != nil
+
+	if !tlsOK && !udpOK {
+		return nil, ErrNoHealthyLane
+	}
+
+	// 1. Strict WhyTLS mode or WhyUDP unavailable -> WhyTLS parallel pool.
+	if s.Mode == proto.ModeTLS || !udpOK {
+		return s.OpenTCP(ctx, targetAddr)
+	}
+
+	// 2. UDP-preferred mode or WhyTLS unavailable -> Native QUIC stream (+ instant TLS fallback).
+	if s.Mode == proto.ModeUDP || !tlsOK {
+		conn, err := s.openNativeQUICStream(ctx, ul, targetAddr)
+		if err == nil {
+			return conn, nil
+		}
+		if tlsOK && ctx.Err() == nil {
+			return s.OpenTCP(ctx, targetAddr)
+		}
+		return nil, err
+	}
+
+	// 3. Hybrid 2.0 (both WhyUDP BBRv2/Brutal and WhyTLS BBR pool are healthy!):
+	tScore := tl.Score()
+	uScore := ul.Score()
+	useNativeUDP := true
+	if uScore > tScore*1.8 {
+		// Slow-UDP melt-breaker (e.g. peak-hour ISP UDP QoS): route cleanly to WhyTLS!
+		useNativeUDP = false
+	} else if s.ActiveStreamCount() >= 2 {
+		// Multi-stream concurrency (Speedtest / parallel downloads):
+		// Aggregate ~70% WhyUDP Native Streams + ~30% WhyTLS Parallel BBR TCP Pool!
+		if s.hybridRR.Add(1)%10 >= 7 {
+			useNativeUDP = false
+		}
+	}
+
+	if useNativeUDP {
+		conn, err := s.openNativeQUICStream(ctx, ul, targetAddr)
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() == nil && tlsOK {
+			return s.OpenTCP(ctx, targetAddr)
+		}
+		return nil, err
+	}
+
+	// Routed to WhyTLS pool (with instant fallback to WhyUDP native stream on error).
+	st, err := s.OpenTCP(ctx, targetAddr)
+	if err == nil {
+		return st, nil
+	}
+	if ctx.Err() == nil && udpOK {
+		return s.openNativeQUICStream(ctx, ul, targetAddr)
+	}
+	return nil, err
+}
+
+func (s *Session) openNativeQUICStream(ctx context.Context, ul *Lane, targetAddr string) (ProxyConn, error) {
+	qconn := ul.QUICConn()
+	if qconn == nil {
+		return nil, ErrNoHealthyLane
+	}
+	qst, err := qconn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	padLen := 32 + proto.RandIntn(65)
+	_ = qst.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := proto.WriteNativeOpenTCP(qst, targetAddr, padLen); err != nil {
+		qst.CancelRead(0)
+		qst.CancelWrite(0)
+		return nil, err
+	}
+	if err := proto.ReadNativeOpenAck(qst); err != nil {
+		qst.CancelRead(0)
+		qst.CancelWrite(0)
+		return nil, err
+	}
+	_ = qst.SetDeadline(time.Time{})
+
+	s.activeNative.Add(1)
+	return &NativeQUICStream{
+		stream:  qst,
+		lane:    ul,
+		session: s,
+	}, nil
+}
+
+// NativeQUICStream wraps an independent native QUIC stream as a zero-framing ProxyConn.
+type NativeQUICStream struct {
+	stream  *quic.Stream
+	lane    *Lane
+	session *Session
+	closed  atomic.Bool
+}
+
+var _ ProxyConn = (*NativeQUICStream)(nil)
+
+func (n *NativeQUICStream) Read(p []byte) (int, error) {
+	nr, err := n.stream.Read(p)
+	if nr > 0 {
+		n.lane.RecordNativeBytes(0, uint64(nr))
+	}
+	return nr, err
+}
+
+func (n *NativeQUICStream) Write(p []byte) (int, error) {
+	nw, err := n.stream.Write(p)
+	if nw > 0 {
+		n.lane.RecordNativeBytes(uint64(nw), 0)
+	}
+	return nw, err
+}
+
+func (n *NativeQUICStream) CloseWrite() error {
+	return n.stream.Close()
+}
+
+func (n *NativeQUICStream) Close() error {
+	if n.closed.CompareAndSwap(false, true) {
+		n.session.activeNative.Add(-1)
+	}
+	n.stream.CancelRead(0)
+	return n.stream.Close()
+}
+
+func (n *NativeQUICStream) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (n *NativeQUICStream) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (n *NativeQUICStream) SetDeadline(t time.Time) error      { return n.stream.SetDeadline(t) }
+func (n *NativeQUICStream) SetReadDeadline(t time.Time) error  { return n.stream.SetReadDeadline(t) }
+func (n *NativeQUICStream) SetWriteDeadline(t time.Time) error { return n.stream.SetWriteDeadline(t) }
+
+// OpenTCP opens a new multiplexed TCP stream over WhyTLS Pool / framed fallback.
 func (s *Session) OpenTCP(ctx context.Context, targetAddr string) (*Stream, error) {
 	if s.closed.Load() {
 		return nil, ErrSessionClosed
@@ -876,7 +1057,15 @@ func (st *Stream) boundLane() *Lane {
 }
 
 func (st *Stream) setBoundLane(l *Lane) {
-	st.lanePtr.Store(l)
+	old := st.lanePtr.Swap(l)
+	if old != l {
+		if old != nil {
+			old.DecActiveStreams()
+		}
+		if l != nil {
+			l.IncActiveStreams()
+		}
+	}
 }
 
 func newStream(s *Session, id uint32) *Stream {
@@ -939,14 +1128,15 @@ func (st *Stream) Write(p []byte) (int, error) {
 		flags := byte(0)
 		payload := chunk
 		// Per-session dynamic Anti-TLS-in-TLS Padding (first StopFrames only; ZERO bulk overhead after!).
-		if fIdx < padProf.StopFrames && chunkLen >= 80 && chunkLen <= 2048 {
+		// Covers both ClientHello (~517B) AND ServerHello+Certificate chains (up to ~6KB).
+		if fIdx < padProf.StopFrames && chunkLen >= 80 && chunkLen <= 6144 {
 			span := padProf.MaxPad - padProf.MinPad
 			if span < 32 {
 				span = 32
 			}
 			padLen := padProf.MinPad + proto.RandIntn(span)
-			if chunkLen > 900 && padLen > 160 {
-				padLen = 48 + proto.RandIntn(113) // Stay MTU-friendly for QUIC
+			if chunkLen > 900 && padLen > 256 {
+				padLen = 64 + proto.RandIntn(193)
 			}
 			payload = proto.WrapPaddedPayload(chunk, padLen)
 			flags |= proto.FlagPadded
@@ -990,14 +1180,18 @@ func (st *Stream) CloseWrite() error {
 }
 
 func (st *Stream) closeLocal(err error) {
-	st.closed.Store(true)
+	if st.closed.CompareAndSwap(false, true) {
+		st.setBoundLane(nil)
+	}
 	st.rb.CloseWithError(err)
 	st.deliverOpenAck(err)
 }
 
 func (st *Stream) Close() error {
 	_ = st.CloseWrite()
-	st.closed.Store(true)
+	if st.closed.CompareAndSwap(false, true) {
+		st.setBoundLane(nil)
+	}
 	st.rb.CloseWithError(io.EOF)
 	st.session.removeStream(st.ID)
 	return nil
@@ -1007,3 +1201,9 @@ func (st *Stream) Close() error {
 func (st *Stream) ReorderStats() (duplicates, outOfOrder uint64) {
 	return st.rb.Stats()
 }
+
+func (st *Stream) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
+func (st *Stream) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
+func (st *Stream) SetDeadline(t time.Time) error      { _ = st.SetReadDeadline(t); return st.SetWriteDeadline(t) }
+func (st *Stream) SetReadDeadline(t time.Time) error  { return nil }
+func (st *Stream) SetWriteDeadline(t time.Time) error { return nil }

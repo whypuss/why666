@@ -16,10 +16,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
 	"github.com/whypuss/why666/whynet/pkg/proto"
 	"github.com/whypuss/why666/whynet/pkg/transport"
 )
+
+var clientCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
 
 // Client maintains a hybrid TLS + QUIC/UDP session to a WhyNet server and exposes
 // local SOCKS5 (TCP + UDP Associate) and HTTP/HTTPS proxies.
@@ -114,8 +121,8 @@ func (c *Client) onLaneEnded(kind transport.LaneKind) {
 	}
 }
 
-// MaybeScaleWhyTLSPool asynchronously grows the parallel WhyTLS connection pool (up to 4 lanes)
-// under multi-stream concurrency, eliminating single-TCP Head-of-Line blocking like AnyTLS.
+// MaybeScaleWhyTLSPool asynchronously grows the warm WhyTLS connection pool (up to 8 lanes)
+// targeting 1-to-1 stream isolation (AnyTLS-style) to eliminate TCP-over-TCP HoL blocking.
 func (c *Client) MaybeScaleWhyTLSPool() {
 	tlsCount := c.session.TLSLaneCount()
 	if tlsCount == 0 || tlsCount >= transport.MaxTLSPoolSize {
@@ -123,8 +130,9 @@ func (c *Client) MaybeScaleWhyTLSPool() {
 	}
 	active := c.session.ActiveStreamCount()
 	_, udpSt := c.session.LaneSnapshot()
-	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount*2
-	if !needScale && active >= tlsCount*4 {
+	// 1-to-1 isolation when using WhyTLS (tls mode or UDP unavailable); scale on demand in hybrid.
+	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount
+	if !needScale && active >= tlsCount*2 {
 		needScale = true
 	}
 	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
@@ -316,7 +324,7 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(conn, 128*1024)
 	lane := transport.NewLane(transport.LaneTLS, &bufferedTLSConn{Conn: conn, br: br}, nil)
 	c.session.AttachLane(lane)
 	return nil
@@ -348,6 +356,8 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		_ = rawUDP.Close()
 		return err
 	}
+	// Apply Aggressive BBRv2 (default) or Hysteria2 Brutal (when UpMbps > 0)!
+	transport.ApplyWhyUDPCongestion(qconn, c.cfg.UpMbps)
 
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
@@ -493,7 +503,7 @@ func (c *Client) handleSocks5(conn net.Conn) {
 	case 0x01: // CONNECT (TCP)
 		c.MaybeScaleWhyTLSPool()
 		dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-		st, err := c.session.OpenTCP(dialCtx, targetAddr)
+		st, err := c.session.OpenTCPConn(dialCtx, targetAddr)
 		cancel()
 		if err != nil {
 			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -506,12 +516,16 @@ func (c *Client) handleSocks5(conn net.Conn) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(st, conn)
+			bp := clientCopyPool.Get().(*[]byte)
+			_, _ = io.CopyBuffer(st, conn, *bp)
+			clientCopyPool.Put(bp)
 			_ = st.CloseWrite()
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(conn, st)
+			bp := clientCopyPool.Get().(*[]byte)
+			_, _ = io.CopyBuffer(conn, st, *bp)
+			clientCopyPool.Put(bp)
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
@@ -675,7 +689,7 @@ func (c *Client) handleHTTP(conn net.Conn) {
 
 	c.MaybeScaleWhyTLSPool()
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-	st, err := c.session.OpenTCP(dialCtx, target)
+	st, err := c.session.OpenTCPConn(dialCtx, target)
 	cancel()
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -696,12 +710,16 @@ func (c *Client) handleHTTP(conn net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(st, br)
+		bp := clientCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(st, br, *bp)
+		clientCopyPool.Put(bp)
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, st)
+		bp := clientCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(conn, st, *bp)
+		clientCopyPool.Put(bp)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -8,7 +9,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/congestion"
+	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
+	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/whypuss/why666/whynet/pkg/proto"
 )
 
@@ -33,18 +37,20 @@ type LaneStats struct {
 	FramesRx  uint64        `json:"frames_rx"`
 }
 
-// Lane wraps a single bidirectional WhyNet transport connection (TLS or QUIC/UDP).
+// Lane wraps a single bidirectional WhyNet transport connection (WhyTLS or WhyUDP/QUIC).
 type Lane struct {
 	Kind     LaneKind
 	rwc      io.ReadWriteCloser
-	quicConn *quic.Conn     // Optional: non-nil for QUIC/UDP lanes to enable RFC 9221 Datagrams
+	bw       *bufio.Writer  // 128 KiB coalescing writer for WhyTLS (eliminates 16KB+21B TLS record tail fragments)
+	quicConn *quic.Conn     // Optional: non-nil for WhyUDP/QUIC lanes (enables native multi-stream & RFC 9221 Datagrams)
 	pktConn  net.PacketConn // Optional: owned client UDP PacketConn closed on lane teardown
 
 	writeMu sync.Mutex
 
-	healthy  atomic.Bool
-	closed   atomic.Bool
-	rttNs    atomic.Int64
+	healthy       atomic.Bool
+	closed        atomic.Bool
+	activeStreams atomic.Int32
+	rttNs         atomic.Int64
 	jitterNs atomic.Int64
 	inFlight atomic.Int64
 	bytesTx  atomic.Uint64
@@ -61,8 +67,10 @@ func NewLane(kind LaneKind, rwc io.ReadWriteCloser, qconn *quic.Conn) *Lane {
 		rwc:      rwc,
 		quicConn: qconn,
 	}
+	if kind == LaneTLS {
+		l.bw = bufio.NewWriterSize(rwc, 128*1024)
+	}
 	l.healthy.Store(true)
-	// Seed initial RTT estimate slightly favoring UDP until real PING probes arrive.
 	if kind == LaneUDP {
 		l.rttNs.Store(int64(20 * time.Millisecond))
 	} else {
@@ -70,6 +78,49 @@ func NewLane(kind LaneKind, rwc io.ReadWriteCloser, qconn *quic.Conn) *Lane {
 	}
 	l.lastSeen.Store(time.Now().UnixNano())
 	return l
+}
+
+// QUICConn returns the underlying QUIC connection for native multi-stream fast path.
+func (l *Lane) QUICConn() *quic.Conn {
+	if l == nil || !l.IsHealthy() {
+		return nil
+	}
+	return l.quicConn
+}
+
+// RecordNativeBytes updates lane telemetry and liveness from native QUIC stream I/O.
+func (l *Lane) RecordNativeBytes(tx, rx uint64) {
+	if l == nil {
+		return
+	}
+	if tx > 0 {
+		l.bytesTx.Add(tx)
+		l.framesTx.Add(1)
+	}
+	if rx > 0 {
+		l.bytesRx.Add(rx)
+		l.framesRx.Add(1)
+		l.lastSeen.Store(time.Now().UnixNano())
+	}
+}
+
+func (l *Lane) ActiveStreams() int32 {
+	if l == nil {
+		return 0
+	}
+	return l.activeStreams.Load()
+}
+
+func (l *Lane) IncActiveStreams() {
+	if l != nil {
+		l.activeStreams.Add(1)
+	}
+}
+
+func (l *Lane) DecActiveStreams() {
+	if l != nil {
+		l.activeStreams.Add(-1)
+	}
 }
 
 func (l *Lane) IsHealthy() bool {
@@ -131,7 +182,15 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
 	}
-	err := proto.WriteFrame(l.rwc, f)
+	var err error
+	if l.bw != nil {
+		err = proto.WriteFrame(l.bw, f)
+		if err == nil {
+			err = l.bw.Flush()
+		}
+	} else {
+		err = proto.WriteFrame(l.rwc, f)
+	}
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = wd.SetWriteDeadline(time.Time{})
 	}
@@ -170,7 +229,6 @@ func (l *Lane) RecordRTT(sample time.Duration) {
 		l.rttNs.Store(int64(sample))
 		return
 	}
-	// EWMA alpha = 0.25
 	next := (prev*3 + sample) / 4
 	diff := sample - prev
 	if diff < 0 {
@@ -195,7 +253,6 @@ func (l *Lane) Score() float64 {
 	}
 	jitMs := float64(l.jitterNs.Load()) / float64(time.Millisecond)
 	inFlightKB := float64(l.inFlight.Load()) / 1024.0
-	// Cost = RTT + 0.5*Jitter + 0.08ms per KB currently queued in flight
 	return rttMs + 0.5*jitMs + inFlightKB*0.08
 }
 
@@ -247,8 +304,28 @@ func (l *Lane) Stats() LaneStats {
 	}
 }
 
-// DefaultQUICConfig returns a high-throughput, stealth-tuned QUIC configuration:
+// ApplyWhyUDPCongestion replaces quic-go's timid default Cubic/Reno congestion control
+// with Aggressive BBRv2 (default, zero-config high-BDP cross-border turbo) or
+// Hysteria2-grade Brutal congestion control when an explicit Mbps target is configured.
+func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
+	if qconn == nil {
+		return
+	}
+	const initMSS = congestion.ByteCount(1200)
+	if mbps > 0 {
+		bps := uint64(mbps) * 125_000 // Mbps -> bytes/sec
+		if bps < 65536 {
+			bps = 65536
+		}
+		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
+		return
+	}
+	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, bbr2.ProfileAggressive))
+}
+
+// DefaultQUICConfig returns a high-throughput, stealth-tuned WhyUDP QUIC configuration:
 // - InitialPacketSize 1200 fits cleanly inside 1500 MTU with our 19-byte StealthPacketConn wrapper
+// - MaxIncomingStreams 4096 enables massive concurrent native QUIC streams (like Hysteria2)
 // - Large receive windows (8-64 MiB) maximize international high-BDP throughput
 // - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
 func DefaultQUICConfig() *quic.Config {
@@ -257,6 +334,7 @@ func DefaultQUICConfig() *quic.Config {
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
 		InitialPacketSize:              1200,
+		MaxIncomingStreams:             4096,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,  // 8 MiB
 		MaxStreamReceiveWindow:         32 * 1024 * 1024, // 32 MiB
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024, // 16 MiB
