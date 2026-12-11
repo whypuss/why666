@@ -355,3 +355,160 @@ func TestHybridFallbackWhenUDPBlocked(t *testing.T) {
 		t.Fatalf("fallback echo mismatch: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestHybridFallbackWhenTCPBlockedUsesUDP(t *testing.T) {
+	echoAddr, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	// Server with TCP disabled (simulates TCP port blocked/unreachable while UDP port is open!)
+	f := false
+	logger := log.New(io.Discard, "", 0)
+	token := "tcp-blocked-token"
+	srv, err := server.New(&proto.ServerConfig{
+		Listen:    "127.0.0.1:0",
+		Token:     token,
+		SNI:       "localhost",
+		EnableTLS: &f,
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	start := time.Now()
+	cli, err := client.New(&proto.ClientConfig{
+		Server:    srv.Addr(),
+		Token:     token,
+		SNI:       "localhost",
+		Mode:      proto.ModeHybrid,
+		PinSHA256: srv.PinSHA256(),
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("hybrid client failed to fall back to UDP when TCP is blocked: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("instant UDP failover took too long: %v (expected < 1s)", elapsed)
+	}
+
+	tlsSt, udpSt := cli.Session().LaneSnapshot()
+	if tlsSt.Healthy || !udpSt.Healthy {
+		t.Fatalf("expected TLS=false UDP=true, got TLS=%v UDP=%v", tlsSt.Healthy, udpSt.Healthy)
+	}
+
+	st, err := cli.Session().OpenTCP(ctx, echoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("SURVIVED_TCP_BLOCK_VIA_UDP")
+	_, _ = st.Write(want)
+	_ = st.CloseWrite()
+	got, err := io.ReadAll(st)
+	_ = st.Close()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("udp-only echo mismatch: got=%q err=%v", string(got), err)
+	}
+}
+
+func TestSeparateTCPAndUDPPorts(t *testing.T) {
+	echoAddr, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	// Pick two distinct ports: TCP on tcpAddr, UDP on udpAddr.
+	l1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpAddr := l1.Addr().String()
+	l1.Close()
+
+	l2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpAddr := l2.LocalAddr().String()
+	l2.Close()
+
+	logger := log.New(io.Discard, "", 0)
+	token := "dual-port-token"
+	srv, err := server.New(&proto.ServerConfig{
+		Listen:    tcpAddr,
+		UDPListen: udpAddr,
+		Token:     token,
+		SNI:       "localhost",
+		Mode:      proto.ModeHybrid,
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Round-trip share URI with separate udpPort!
+	uri := proto.BuildShareURI(proto.ClientConfig{
+		Server:    tcpAddr,
+		UDPServer: udpAddr,
+		Token:     token,
+		SNI:       "localhost",
+		Mode:      proto.ModeHybrid,
+		Insecure:  true,
+		PinSHA256: srv.PinSHA256(),
+	}, "dual-port")
+	parsed, err := proto.ParseShareURI(uri)
+	if err != nil {
+		t.Fatalf("ParseShareURI(%s): %v", uri, err)
+	}
+	if parsed.Server != tcpAddr || parsed.EffectiveUDPServer() != udpAddr {
+		t.Fatalf("parsed ports mismatch: server=%s udp=%s (want tcp=%s udp=%s)", parsed.Server, parsed.EffectiveUDPServer(), tcpAddr, udpAddr)
+	}
+
+	cli, err := client.New(parsed, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("dual-port connect failed: %v", err)
+	}
+
+	// Wait briefly for both lanes to attach.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		ts, us := cli.Session().LaneSnapshot()
+		if ts.Healthy && us.Healthy {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ts, us := cli.Session().LaneSnapshot()
+	if !ts.Healthy || !us.Healthy {
+		t.Fatalf("expected both separate-port lanes healthy: TLS=%v UDP=%v", ts.Healthy, us.Healthy)
+	}
+
+	st, err := cli.Session().OpenTCP(ctx, echoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("DUAL_PORT_TCP_AND_UDP_OK")
+	_, _ = st.Write(want)
+	_ = st.CloseWrite()
+	got, err := io.ReadAll(st)
+	_ = st.Close()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("dual-port echo mismatch: got=%q err=%v", string(got), err)
+	}
+}

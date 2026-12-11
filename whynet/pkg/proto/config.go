@@ -13,18 +13,26 @@ import (
 
 // ServerConfig defines the WhyNet server configuration JSON schema.
 type ServerConfig struct {
-	Listen     string `json:"listen"`                // e.g. ":8443" (TCP TLS + UDP QUIC on same port)
-	Token      string `json:"token"`                 // Pre-shared authentication token
-	Cert       string `json:"cert"`                  // PEM certificate path
-	Key        string `json:"key"`                   // PEM private key path
-	SNI        string `json:"sni,omitempty"`         // Advertised SNI for share URI
-	Mode       Mode   `json:"mode,omitempty"`        // Default mode hint: hybrid|race|udp|tls
-	UpMbps     uint32 `json:"up_mbps,omitempty"`     // Server outbound bandwidth hint (Mbps)
-	DownMbps   uint32 `json:"down_mbps,omitempty"`   // Server inbound bandwidth hint (Mbps)
-	Masquerade string `json:"masquerade,omitempty"`  // Optional upstream URL for active-probing fallback
-	EnableTLS  *bool  `json:"enable_tls,omitempty"`  // Default true
-	EnableUDP  *bool  `json:"enable_udp,omitempty"`  // Default true
-	LogLevel   string `json:"log_level,omitempty"`   // info|debug|warn
+	Listen     string `json:"listen"`                 // e.g. ":8443" (TCP TLS 1.3; also UDP QUIC when udp_listen is empty)
+	UDPListen  string `json:"udp_listen,omitempty"`   // Optional separate UDP/QUIC listen address, e.g. ":8444"
+	Token      string `json:"token"`                  // Pre-shared authentication token
+	Cert       string `json:"cert"`                   // PEM certificate path
+	Key        string `json:"key"`                    // PEM private key path
+	SNI        string `json:"sni,omitempty"`          // Advertised SNI for share URI
+	Mode       Mode   `json:"mode,omitempty"`         // Default mode hint: hybrid|race|udp|tls
+	UpMbps     uint32 `json:"up_mbps,omitempty"`      // Server outbound bandwidth hint (Mbps)
+	DownMbps   uint32 `json:"down_mbps,omitempty"`    // Server inbound bandwidth hint (Mbps)
+	Masquerade string `json:"masquerade,omitempty"`   // Optional upstream URL for active-probing fallback
+	EnableTLS  *bool  `json:"enable_tls,omitempty"`   // Default true
+	EnableUDP  *bool  `json:"enable_udp,omitempty"`   // Default true
+	LogLevel   string `json:"log_level,omitempty"`    // info|debug|warn
+}
+
+func (c *ServerConfig) EffectiveUDPListen() string {
+	if strings.TrimSpace(c.UDPListen) != "" {
+		return strings.TrimSpace(c.UDPListen)
+	}
+	return c.Listen
 }
 
 func (c *ServerConfig) TLSEnabled() bool {
@@ -37,17 +45,25 @@ func (c *ServerConfig) UDPEnabled() bool {
 
 // ClientConfig defines the WhyNet client configuration JSON schema.
 type ClientConfig struct {
-	Server     string `json:"server"`                // host:port
-	Token      string `json:"token"`                 // Pre-shared authentication token
-	SNI        string `json:"sni,omitempty"`         // TLS/QUIC SNI
-	Mode       Mode   `json:"mode,omitempty"`        // hybrid|race|udp|tls
-	Insecure   bool   `json:"insecure,omitempty"`    // Allow self-signed certificates
-	PinSHA256  string `json:"pin_sha256,omitempty"`  // Optional hex SHA256 cert pin
-	UpMbps     uint32 `json:"up_mbps,omitempty"`     // Client uplink bandwidth hint (Mbps)
-	DownMbps   uint32 `json:"down_mbps,omitempty"`   // Client downlink bandwidth hint (Mbps)
-	Socks5Addr string `json:"socks5,omitempty"`      // Local SOCKS5 listen addr, e.g. "127.0.0.1:1080"
-	HTTPAddr   string `json:"http,omitempty"`        // Local HTTP proxy listen addr, e.g. "127.0.0.1:1081"
+	Server     string `json:"server"`                 // TCP/TLS host:port (and default UDP host:port)
+	UDPServer  string `json:"udp_server,omitempty"`   // Optional independent UDP/QUIC host:port
+	Token      string `json:"token"`                  // Pre-shared authentication token
+	SNI        string `json:"sni,omitempty"`          // TLS/QUIC SNI
+	Mode       Mode   `json:"mode,omitempty"`         // hybrid|race|udp|tls
+	Insecure   bool   `json:"insecure,omitempty"`     // Allow self-signed certificates
+	PinSHA256  string `json:"pin_sha256,omitempty"`   // Optional hex SHA256 cert pin
+	UpMbps     uint32 `json:"up_mbps,omitempty"`      // Client uplink bandwidth hint (Mbps)
+	DownMbps   uint32 `json:"down_mbps,omitempty"`    // Client downlink bandwidth hint (Mbps)
+	Socks5Addr string `json:"socks5,omitempty"`       // Local SOCKS5 listen addr, e.g. "127.0.0.1:1080"
+	HTTPAddr   string `json:"http,omitempty"`         // Local HTTP proxy listen addr, e.g. "127.0.0.1:1081"
 	LogLevel   string `json:"log_level,omitempty"`
+}
+
+func (c *ClientConfig) EffectiveUDPServer() string {
+	if strings.TrimSpace(c.UDPServer) != "" {
+		return strings.TrimSpace(c.UDPServer)
+	}
+	return c.Server
 }
 
 func LoadServerConfig(path string) (*ServerConfig, error) {
@@ -124,6 +140,15 @@ func BuildShareURI(cfg ClientConfig, remark string) string {
 	if cfg.DownMbps > 0 {
 		q.Set("down", strconv.FormatUint(uint64(cfg.DownMbps), 10))
 	}
+	if cfg.UDPServer != "" && cfg.UDPServer != cfg.Server {
+		h1, _, err1 := net.SplitHostPort(cfg.Server)
+		h2, p2, err2 := net.SplitHostPort(cfg.UDPServer)
+		if err1 == nil && err2 == nil && h1 == h2 && p2 != "" {
+			q.Set("udpPort", p2)
+		} else {
+			q.Set("udpServer", cfg.UDPServer)
+		}
+	}
 	u.RawQuery = q.Encode()
 	if remark != "" {
 		u.Fragment = remark
@@ -174,6 +199,14 @@ func ParseShareURI(raw string) (*ClientConfig, error) {
 	if v := q.Get("down"); v != "" {
 		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
 			cfg.DownMbps = uint32(n)
+		}
+	}
+	if us := strings.TrimSpace(q.Get("udpServer")); us != "" {
+		cfg.UDPServer = us
+	} else if up := strings.TrimSpace(q.Get("udpPort")); up != "" {
+		if p, err := strconv.Atoi(up); err == nil && p > 0 && p <= 65535 {
+			host, _, _ := net.SplitHostPort(u.Host)
+			cfg.UDPServer = net.JoinHostPort(host, strconv.Itoa(p))
 		}
 	}
 	return cfg, nil

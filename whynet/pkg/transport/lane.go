@@ -95,6 +95,17 @@ func (l *Lane) Close() error {
 	return err
 }
 
+func (l *Lane) IdleDuration() time.Duration {
+	if l == nil {
+		return time.Hour
+	}
+	last := l.lastSeen.Load()
+	if last <= 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
+}
+
 // WriteFrame writes a WhyNet frame atomically on this lane and updates telemetry.
 func (l *Lane) WriteFrame(f *proto.Frame) error {
 	if !l.IsHealthy() {
@@ -105,11 +116,18 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 	defer l.inFlight.Add(-sz)
 
 	l.writeMu.Lock()
+	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	}
 	err := proto.WriteFrame(l.rwc, f)
+	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(time.Time{})
+	}
 	l.writeMu.Unlock()
 
 	if err != nil {
 		l.healthy.Store(false)
+		_ = l.Close()
 		return err
 	}
 	l.bytesTx.Add(uint64(sz))

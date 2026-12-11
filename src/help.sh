@@ -34,7 +34,7 @@ show_help() {
             "   whynet add [port|auto] [mode|ext_port] [ext_port] 一键安装 WhyNet 节点 (支持 NAT 外部端口)"
             "   whynet info | url | qr | client | doctor        查看节点、分享链接、二维码或全链路自检诊断"
             "   whynet mode [hybrid|race|udp|tls]               切换加速模式 (混合/竞速/UDP/TLS)"
-            "   whynet port [port] | nat [ext_port] | host [ip] 换本机端口、设 NAT 外部端口与入口 IP/域名\n"
+            "   whynet port [tcp] | udpport [udp] [nat_udp] | host [ip] 独立配置 TCP/UDP 端口与入口 IP\n"
             "AI 部署与自动化:"
             "   ai json                                         以结构化 JSON 导出所有节点与 Argo 信息"
             "   ai deploy --protocols \"...\" [--argo ...] [--json] 声明式无交互批量部署"

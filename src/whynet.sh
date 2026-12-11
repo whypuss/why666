@@ -152,9 +152,12 @@ whynet_build_info() {
     whynet_url=""
     whynet_client_cmd=""
     whynet_cur_port=""
+    whynet_cur_udp_port=""
     whynet_cur_ext_port=""
+    whynet_cur_ext_udp_port=""
     whynet_cur_ext_host=""
     whynet_cur_share_port=""
+    whynet_cur_share_udp_port=""
     whynet_cur_mode=""
     whynet_cur_sni=""
     whynet_cur_token=""
@@ -165,15 +168,31 @@ whynet_build_info() {
     [[ ! -f $is_whynet_conf ]] && return 1
 
     get_ip
-    local listen_val
+    local listen_val udp_listen_val
     listen_val=$(jq -r '.listen // ":8443"' "$is_whynet_conf")
     whynet_cur_port=${listen_val##*:}
+    udp_listen_val=$(jq -r '.udp_listen // empty' "$is_whynet_conf")
+    if [[ $udp_listen_val ]]; then
+        whynet_cur_udp_port=${udp_listen_val##*:}
+    else
+        whynet_cur_udp_port=$whynet_cur_port
+    fi
     whynet_cur_ext_port=$(jq -r '.ext_port // 0' "$is_whynet_conf")
     if [[ $whynet_cur_ext_port =~ ^[0-9]+$ && $whynet_cur_ext_port -gt 0 ]]; then
         whynet_cur_share_port=$whynet_cur_ext_port
     else
         whynet_cur_ext_port=0
         whynet_cur_share_port=$whynet_cur_port
+    fi
+    whynet_cur_ext_udp_port=$(jq -r '.ext_udp_port // 0' "$is_whynet_conf")
+    if [[ $whynet_cur_ext_udp_port =~ ^[0-9]+$ && $whynet_cur_ext_udp_port -gt 0 ]]; then
+        whynet_cur_share_udp_port=$whynet_cur_ext_udp_port
+    elif [[ $udp_listen_val ]]; then
+        whynet_cur_ext_udp_port=0
+        whynet_cur_share_udp_port=$whynet_cur_udp_port
+    else
+        whynet_cur_ext_udp_port=0
+        whynet_cur_share_udp_port=$whynet_cur_share_port
     fi
     whynet_cur_mode=$(jq -r '.mode // "hybrid"' "$is_whynet_conf")
     whynet_cur_sni=$(jq -r '.sni // "www.cloudflare.com"' "$is_whynet_conf")
@@ -194,6 +213,7 @@ whynet_build_info() {
     enc_sni=$(jq -rn --arg v "$whynet_cur_sni" '$v|@uri')
 
     local q="mode=${whynet_cur_mode}&sni=${enc_sni}&insecure=1"
+    [[ $whynet_cur_share_udp_port && $whynet_cur_share_udp_port != "$whynet_cur_share_port" ]] && q+="&udpPort=${whynet_cur_share_udp_port}"
     [[ $whynet_cur_pin ]] && q+="&pinSHA256=${whynet_cur_pin}"
     [[ $whynet_cur_up && $whynet_cur_up != "0" ]] && q+="&up=${whynet_cur_up}"
     [[ $whynet_cur_down && $whynet_cur_down != "0" ]] && q+="&down=${whynet_cur_down}"
@@ -333,10 +353,18 @@ whynet_info() {
     msg "协议 (protocol)\t\t= \e[45mwhynet (TLS 1.3 TCP + QUIC UDP 同端口双通道)\e[0m"
     msg "地址 (address)\t\t= \e[45m${whynet_cur_addr}\e[0m"
     if [[ $whynet_cur_ext_port -gt 0 && $whynet_cur_ext_port != "$whynet_cur_port" ]]; then
-        msg "本机监听端口\t\t= \e[45m${whynet_cur_port} (TCP+UDP)\e[0m"
-        msg "NAT 外部端口\t\t= \e[45m${whynet_cur_ext_port} -> ${whynet_cur_port}\e[0m"
+        msg "TCP 本机/NAT 端口\t= \e[45m${whynet_cur_port} (NAT 外部 ${whynet_cur_ext_port})\e[0m"
     else
-        msg "端口 (port TCP+UDP)\t= \e[45m${whynet_cur_port}\e[0m"
+        msg "TCP 端口 (TLS 1.3)\t= \e[45m${whynet_cur_port}\e[0m"
+    fi
+    if [[ $whynet_cur_share_udp_port != "$whynet_cur_share_port" || $whynet_cur_udp_port != "$whynet_cur_port" ]]; then
+        if [[ $whynet_cur_ext_udp_port -gt 0 && $whynet_cur_ext_udp_port != "$whynet_cur_udp_port" ]]; then
+            msg "UDP 本机/NAT 端口\t= \e[45m${whynet_cur_udp_port} (NAT 外部 ${whynet_cur_ext_udp_port})\e[0m"
+        else
+            msg "UDP 独立端口 (QUIC)\t= \e[45m${whynet_cur_udp_port}\e[0m"
+        fi
+    else
+        msg "UDP 端口 (QUIC)\t\t= \e[45m${whynet_cur_share_udp_port} (同端口)\e[0m"
     fi
     msg "加速模式 (mode)\t\t= \e[45m${whynet_cur_mode}\e[0m"
     msg "认证密钥 (token)\t= \e[45m${whynet_cur_token}\e[0m"
@@ -428,6 +456,26 @@ whynet_change_port() {
     whynet_open_firewall "$new_p"
     whynet_start_and_verify
     msg "\n已更新 WhyNet 同端口 (TCP+UDP): $(_green "$new_p")\n"
+    [[ ! $is_quiet ]] && whynet_info
+}
+
+whynet_set_udp_port() {
+    [[ ! -f $is_whynet_conf ]] && err "尚未配置 WhyNet 协议."
+    local new_up=${1:-}
+    local new_ext_up=${2:-0}
+    whynet_stop_existing
+
+    if [[ ! $new_up || $new_up == "same" || $new_up == "0" ]]; then
+        (umask 077 && jq '.udp_listen = "" | .ext_udp_port = 0' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+    else
+        [[ ! $new_up =~ ^[0-9]+$ || $new_up -lt 1 || $new_up -gt 65535 ]] && err "无效 UDP 端口: $new_up (范围 1-65535, 或填 0 恢复与 TCP 同端口)"
+        [[ ! $new_ext_up =~ ^[0-9]+$ || $new_ext_up -gt 65535 ]] && err "无效 NAT 外部 UDP 端口: $new_ext_up"
+        (umask 077 && jq --arg ul ":${new_up}" --argjson eup "$new_ext_up" '.udp_listen = $ul | .ext_udp_port = $eup' "$is_whynet_conf" >"${is_whynet_conf}.tmp" && mv "${is_whynet_conf}.tmp" "$is_whynet_conf")
+        whynet_open_firewall "$new_up"
+    fi
+    chmod 600 "$is_whynet_conf"
+    whynet_start_and_verify
+    msg "\n已更新 WhyNet UDP/QUIC 独立端口: $(_green "${new_up:-同 TCP 端口}")\n"
     [[ ! $is_quiet ]] && whynet_info
 }
 
@@ -604,6 +652,9 @@ whynet_main() {
     port)
         whynet_change_port "${2:-auto}" "${3:-}"
         ;;
+    udpport | udp-port | uport)
+        whynet_set_udp_port "${2:-0}" "${3:-0}"
+        ;;
     nat | ext | extport)
         whynet_set_nat_port "${2:-0}"
         ;;
@@ -647,7 +698,7 @@ whynet_main() {
         whynet_del
         ;;
     *)
-        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|nat|host|doctor|bench|status|restart|log|update|del]"
+        err "无法识别 whynet 子命令 ($1), 用法: $is_app whynet [add|info|url|qr|client|mode|port|udpport|nat|host|doctor|bench|status|restart|log|update|del]"
         ;;
     esac
 }

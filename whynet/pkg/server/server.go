@@ -110,10 +110,28 @@ func (s *Server) Addr() string {
 	return s.cfg.Listen
 }
 
-// Start binds TCP (TLS 1.3) and UDP (QUIC) sockets on the same port and begins serving.
+// TCPAddr returns the bound TCP/TLS listening address, or empty if disabled/unavailable.
+func (s *Server) TCPAddr() string {
+	if s.tcpLn != nil {
+		return s.tcpLn.Addr().String()
+	}
+	return ""
+}
+
+// UDPAddr returns the bound UDP/QUIC listening address, or empty if disabled/unavailable.
+func (s *Server) UDPAddr() string {
+	if s.quicLn != nil {
+		return s.quicLn.Addr().String()
+	}
+	return ""
+}
+
+// Start binds TCP (TLS 1.3) and UDP (QUIC) sockets (same port or independent ports) and begins serving.
+// If one transport fails to bind while the other succeeds, the server degrades gracefully instead of exiting.
 func (s *Server) Start() error {
 	listenAddr := s.cfg.Listen
-	quicAddr := s.cfg.Listen
+	quicAddr := s.cfg.EffectiveUDPListen()
+	var tcpErr, udpErr error
 
 	if s.cfg.TLSEnabled() {
 		tlsConf := &tls.Config{
@@ -123,13 +141,20 @@ func (s *Server) Start() error {
 		}
 		ln, err := tls.Listen("tcp", listenAddr, tlsConf)
 		if err != nil {
-			return fmt.Errorf("listen tls %s: %w", listenAddr, err)
-		}
-		s.tcpLn = ln
-		// Preserve original host wildcard (e.g. ":83") unless ephemeral port 0 was requested.
-		if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil && (port == "0" || port == "") {
-			_, boundPort, _ := net.SplitHostPort(ln.Addr().String())
-			quicAddr = net.JoinHostPort(host, boundPort)
+			tcpErr = fmt.Errorf("listen tls %s: %w", listenAddr, err)
+			if !s.cfg.UDPEnabled() {
+				return tcpErr
+			}
+			s.logger.Printf("[whynet-server] WARN: TCP/TLS listener on %s unavailable (%v); trying UDP/QUIC", listenAddr, err)
+		} else {
+			s.tcpLn = ln
+			// Preserve original wildcard unless ephemeral port 0 was requested and no separate udp_listen was configured.
+			if s.cfg.UDPListen == "" {
+				if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil && (port == "0" || port == "") {
+					_, boundPort, _ := net.SplitHostPort(ln.Addr().String())
+					quicAddr = net.JoinHostPort(host, boundPort)
+				}
+			}
 		}
 	}
 
@@ -147,13 +172,18 @@ func (s *Server) Start() error {
 			}
 		}
 		if err != nil {
+			udpErr = fmt.Errorf("listen quic %s: %w", quicAddr, err)
 			if s.tcpLn == nil {
-				return fmt.Errorf("listen quic %s: %w", quicAddr, err)
+				return fmt.Errorf("both TCP and UDP listeners failed (tcp=%v, udp=%v)", tcpErr, udpErr)
 			}
 			s.logger.Printf("[whynet-server] WARN: QUIC/UDP listener on %s unavailable (%v); running in TLS 1.3 TCP mode", quicAddr, err)
 		} else {
 			s.quicLn = qln
 		}
+	}
+
+	if s.tcpLn == nil && s.quicLn == nil {
+		return fmt.Errorf("no transport listener started (tcp=%v, udp=%v)", tcpErr, udpErr)
 	}
 
 	if s.tcpLn != nil {
@@ -164,8 +194,8 @@ func (s *Server) Start() error {
 	}
 	go s.reapSessionsLoop()
 
-	s.logger.Printf("[whynet-server] listening on %s (TLS=%v, UDP/QUIC=%v, default_mode=%s)",
-		s.Addr(), s.tcpLn != nil, s.quicLn != nil, s.cfg.Mode)
+	s.logger.Printf("[whynet-server] listening TCP=%q (enabled=%v) UDP/QUIC=%q (enabled=%v) default_mode=%s",
+		s.TCPAddr(), s.tcpLn != nil, s.UDPAddr(), s.quicLn != nil, s.cfg.Mode)
 	return nil
 }
 

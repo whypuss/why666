@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	Version   = "v1.2.2"
+	Version   = "v1.3.0"
 	GitCommit = "dev"
 )
 
@@ -219,6 +219,10 @@ func runCheck(args []string) {
 	if err != nil || port == "" {
 		log.Fatalf("invalid listen address %q: %v", cfg.Listen, err)
 	}
+	_, udpPort, err := net.SplitHostPort(cfg.EffectiveUDPListen())
+	if err != nil || udpPort == "" {
+		udpPort = port
+	}
 	pin := ""
 	if cfg.Cert != "" {
 		pin, _ = proto.CertPinSHA256File(cfg.Cert)
@@ -229,6 +233,7 @@ func runCheck(args []string) {
 	}
 	cli, err := client.New(&proto.ClientConfig{
 		Server:    "127.0.0.1:" + port,
+		UDPServer: "127.0.0.1:" + udpPort,
 		Token:     cfg.Token,
 		SNI:       sni,
 		Mode:      proto.ModeHybrid,
@@ -243,12 +248,19 @@ func runCheck(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := cli.Connect(ctx); err != nil {
-		log.Fatalf("self-check handshake failed on 127.0.0.1:%s: %v", port, err)
+		log.Fatalf("self-check handshake failed on tcp=127.0.0.1:%s udp=127.0.0.1:%s: %v", port, udpPort, err)
 	}
-	// Give the second lane up to 250ms to finish attaching if both are enabled.
-	time.Sleep(150 * time.Millisecond)
+	// Give the second lane up to 400ms to finish attaching asynchronously.
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tlsSt, udpSt := cli.Session().LaneSnapshot()
+		if tlsSt.Healthy && udpSt.Healthy {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	tlsSt, udpSt := cli.Session().LaneSnapshot()
-	fmt.Printf("OK port=%s tls=%v quic=%v mode=%s\n", port, tlsSt.Healthy, udpSt.Healthy, cfg.Mode)
+	fmt.Printf("OK tcp=%v(%s) udp=%v(%s) mode=%s\n", tlsSt.Healthy, port, udpSt.Healthy, udpPort, cfg.Mode)
 }
 
 func runBench(args []string) {

@@ -135,28 +135,32 @@ func (s *Session) AttachLane(lane *Lane) {
 	}
 }
 
-// StartProbing launches active RTT/jitter probing on all attached lanes (client-side).
+// StartProbing launches active RTT/jitter probing and fast silent-lane failover reaping.
 func (s *Session) StartProbing(interval time.Duration) {
 	if interval <= 0 {
-		interval = 3 * time.Second
+		interval = 2 * time.Second
+	}
+	silentTimeout := interval * 3
+	if silentTimeout < 6*time.Second {
+		silentTimeout = 6 * time.Second
 	}
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		// Probe immediately once after attach.
-		s.probeAllLanes()
+		s.probeAllLanes(silentTimeout)
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				s.probeAllLanes()
+				s.probeAllLanes(silentTimeout)
 			}
 		}
 	}()
 }
 
-func (s *Session) probeAllLanes() {
+func (s *Session) probeAllLanes(silentTimeout time.Duration) {
 	s.laneMu.RLock()
 	lanes := []*Lane{s.tlsLane, s.udpLane}
 	s.laneMu.RUnlock()
@@ -170,8 +174,15 @@ func (s *Session) probeAllLanes() {
 		Payload: ts[:],
 	}
 	for _, l := range lanes {
-		if l.IsHealthy() {
-			_ = l.WriteFrame(ping)
+		if !l.IsHealthy() {
+			continue
+		}
+		if l.IdleDuration() > silentTimeout {
+			_ = l.Close()
+			continue
+		}
+		if err := l.WriteFrame(ping); err != nil {
+			_ = l.Close()
 		}
 	}
 }
@@ -388,13 +399,37 @@ func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, raceEligible bo
 		return err1
 	}
 
-	// 5. Hybrid dynamic RTT + In-Flight weighted striping for bulk throughput aggregation.
-	primary, secondary := s.pickWeightedLane(tl, ul)
+	// 5. Hybrid per-stream lane affinity (prevents silent-drop cross-lane ReorderBuffer stalls)
+	// with automatic instant failover to the surviving lane!
+	primary, secondary := s.pickLaneForFrame(tl, ul, f.StreamID)
 	if err := primary.WriteFrame(f); err == nil {
 		return nil
 	}
 	// Instant zero-drop failover to surviving lane!
 	return secondary.WriteFrame(f)
+}
+
+func (s *Session) pickLaneForFrame(tl, ul *Lane, streamID uint32) (primary, secondary *Lane) {
+	// Keep all bulk chunks of the same stream on one healthy lane while balancing
+	// concurrent streams across TCP and UDP by live RTT/jitter/in-flight score.
+	if streamID != 0 {
+		s.streamMu.RLock()
+		st := s.streams[streamID]
+		s.streamMu.RUnlock()
+		if st != nil {
+			pref := st.preferredLane()
+			if pref == LaneUDP {
+				return ul, tl
+			}
+			if pref == LaneTLS {
+				return tl, ul
+			}
+			p, sec := s.pickWeightedLane(tl, ul)
+			st.setPreferredLane(p.Kind)
+			return p, sec
+		}
+	}
+	return s.pickWeightedLane(tl, ul)
 }
 
 func (s *Session) pickWeightedLane(tl, ul *Lane) (primary, secondary *Lane) {
@@ -601,9 +636,29 @@ type Stream struct {
 	nextSeq   uint32
 	writeDone bool
 	closed    atomic.Bool
+	prefLane  atomic.Int32 // 0=unset, 1=TLS, 2=UDP
 
 	ackOnce   sync.Once
 	openAckCh chan error
+}
+
+func (st *Stream) preferredLane() LaneKind {
+	switch st.prefLane.Load() {
+	case 1:
+		return LaneTLS
+	case 2:
+		return LaneUDP
+	default:
+		return ""
+	}
+}
+
+func (st *Stream) setPreferredLane(k LaneKind) {
+	if k == LaneTLS {
+		st.prefLane.Store(1)
+	} else if k == LaneUDP {
+		st.prefLane.Store(2)
+	}
 }
 
 func newStream(s *Session, id uint32) *Stream {

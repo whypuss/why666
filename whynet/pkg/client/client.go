@@ -145,43 +145,33 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	var tlsErr, udpErr error
 	received := 0
-	var graceTimer *time.Timer
-	var graceCh <-chan time.Time
 
-	record := func(r dialRes) {
-		received++
-		if r.kind == transport.LaneTLS {
-			tlsErr = r.err
-		} else {
-			udpErr = r.err
-		}
-		// Happy Eyeballs: once at least one lane succeeds, wait at most 1.5s for the second lane.
-		if r.err == nil && received < expected && graceTimer == nil {
-			graceTimer = time.NewTimer(1500 * time.Millisecond)
-			graceCh = graceTimer.C
-		}
-	}
-
-	timedOutGrace := false
-	for received < expected && !timedOutGrace {
+	// True Happy Eyeballs instant failover: return IMMEDIATELY as soon as EITHER
+	// TCP (TLS) OR UDP (QUIC) connects, while the second lane finishes dialing in
+	// the background without blocking!
+	for received < expected {
 		select {
 		case r := <-resCh:
-			record(r)
-		case <-graceCh:
-			timedOutGrace = true
+			received++
+			if r.kind == transport.LaneTLS {
+				tlsErr = r.err
+			} else {
+				udpErr = r.err
+			}
+			if r.err == nil {
+				goto connected
+			}
 		case <-ctx.Done():
-			timedOutGrace = true
+			goto connected
 		}
 	}
-	if graceTimer != nil {
-		graceTimer.Stop()
-	}
 
+connected:
 	if !c.session.HasAnyHealthyLane() {
-		return fmt.Errorf("failed to connect to %s (tls=%v, udp=%v)", c.cfg.Server, tlsErr, udpErr)
+		return fmt.Errorf("failed to connect to tcp=%s udp=%s (tls=%v, udp=%v)", c.cfg.Server, c.cfg.EffectiveUDPServer(), tlsErr, udpErr)
 	}
 
-	// If a slower lane is still dialing in background, trigger redial if it eventually fails.
+	// Let the slower lane finish connecting in the background; if it fails, trigger redial.
 	if remaining := expected - received; remaining > 0 {
 		go func(rem int) {
 			for i := 0; i < rem; i++ {
@@ -197,7 +187,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		}(remaining)
 	}
 
-	c.session.StartProbing(3 * time.Second)
+	c.session.StartProbing(2 * time.Second)
 	if wantTLS {
 		go c.redialLoop(transport.LaneTLS, c.redialTLSCh)
 		if tlsErr != nil {
@@ -212,8 +202,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
-	c.logger.Printf("[whynet-client] connected to %s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
-		c.cfg.Server, c.cfg.Mode, c.session.IDHex()[:12], tlsSt.Healthy, udpSt.Healthy)
+	c.logger.Printf("[whynet-client] connected to tcp=%s udp=%s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
+		c.cfg.Server, c.cfg.EffectiveUDPServer(), c.cfg.Mode, c.session.IDHex()[:12], tlsSt.Healthy, udpSt.Healthy)
 	return nil
 }
 
@@ -319,7 +309,7 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 
 func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 	tlsConf := proto.BuildClientTLSConfig(c.cfg.SNI, c.cfg.Insecure, c.cfg.PinSHA256, []string{"h3", "whynet"})
-	qconn, err := quic.DialAddr(ctx, c.cfg.Server, tlsConf, transport.DefaultQUICConfig())
+	qconn, err := quic.DialAddr(ctx, c.cfg.EffectiveUDPServer(), tlsConf, transport.DefaultQUICConfig())
 	if err != nil {
 		return err
 	}
