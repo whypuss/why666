@@ -55,9 +55,10 @@ type Lane struct {
 	inFlight atomic.Int64
 	bytesTx  atomic.Uint64
 	bytesRx  atomic.Uint64
-	framesTx atomic.Uint64
-	framesRx atomic.Uint64
-	lastSeen atomic.Int64
+	framesTx     atomic.Uint64
+	framesRx     atomic.Uint64
+	lastSeen     atomic.Int64
+	lastDataNano atomic.Int64
 }
 
 // NewLane creates a healthy transport lane.
@@ -76,7 +77,9 @@ func NewLane(kind LaneKind, rwc io.ReadWriteCloser, qconn *quic.Conn) *Lane {
 	} else {
 		l.rttNs.Store(int64(25 * time.Millisecond))
 	}
-	l.lastSeen.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	l.lastSeen.Store(now)
+	l.lastDataNano.Store(now)
 	return l
 }
 
@@ -114,12 +117,14 @@ func (l *Lane) ActiveStreams() int32 {
 func (l *Lane) IncActiveStreams() {
 	if l != nil {
 		l.activeStreams.Add(1)
+		l.lastDataNano.Store(time.Now().UnixNano())
 	}
 }
 
 func (l *Lane) DecActiveStreams() {
 	if l != nil {
 		l.activeStreams.Add(-1)
+		l.lastDataNano.Store(time.Now().UnixNano())
 	}
 }
 
@@ -169,6 +174,22 @@ func (l *Lane) IdleDuration() time.Duration {
 	return time.Since(time.Unix(0, last))
 }
 
+// DataIdleDuration returns how long this lane has carried zero proxy stream activity
+// (unaffected by background PING/PONG keepalives), used to shrink extra standby WhyTLS lanes.
+func (l *Lane) DataIdleDuration() time.Duration {
+	if l == nil {
+		return time.Hour
+	}
+	if l.activeStreams.Load() > 0 {
+		return 0
+	}
+	last := l.lastDataNano.Load()
+	if last <= 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
+}
+
 // WriteFrame writes a WhyNet frame atomically on this lane and updates telemetry.
 func (l *Lane) WriteFrame(f *proto.Frame) error {
 	if !l.IsHealthy() {
@@ -203,6 +224,9 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 	}
 	l.bytesTx.Add(uint64(sz))
 	l.framesTx.Add(1)
+	if f.Type != proto.TypePing && f.Type != proto.TypePong && f.Type != proto.TypePad {
+		l.lastDataNano.Store(time.Now().UnixNano())
+	}
 	return nil
 }
 

@@ -75,7 +75,6 @@ type Session struct {
 	streams      map[uint32]*Stream
 	nextStreamID atomic.Uint32
 	activeNative atomic.Int32
-	hybridRR     atomic.Uint64
 
 	onOpenTCP OpenTCPHandler
 	onUDPData UDPDataHandler
@@ -199,6 +198,14 @@ func (s *Session) ActiveStreamCount() int {
 	return n + int(s.activeNative.Load())
 }
 
+// FramedStreamCount returns only the number of active framed (WhyTLS) streams.
+func (s *Session) FramedStreamCount() int {
+	s.streamMu.RLock()
+	n := len(s.streams)
+	s.streamMu.RUnlock()
+	return n
+}
+
 // pickBestTLSLaneLocked selects the least-loaded healthy WhyTLS lane from the warm pool:
 // prefers idle lanes (ActiveStreams == 0) for true 1-to-1 stream isolation (eliminating
 // cross-stream TCP-over-TCP HoL like AnyTLS), breaking ties by lowest RTT/in-flight score.
@@ -247,7 +254,7 @@ func (s *Session) StartProbing(interval time.Duration) {
 			return
 		case <-t.C:
 		}
-		s.probeAllLanes(10*time.Second, 0, false)
+		s.probeAllLanes(10*time.Second, 0)
 
 		for {
 			active := s.ActiveStreamCount() > 0
@@ -269,23 +276,24 @@ func (s *Session) StartProbing(interval time.Duration) {
 				timer.Stop()
 				return
 			case <-timer.C:
-				s.probeAllLanes(silentTimeout, minIdle, !active)
+				s.probeAllLanes(silentTimeout, minIdle)
 			}
 		}
 	}()
 }
 
-func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration, shrinkIdlePool bool) {
+func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration) {
 	s.laneMu.RLock()
 	tlsCopy := make([]*Lane, len(s.tlsLanes))
 	copy(tlsCopy, s.tlsLanes)
 	ul := s.udpLane
 	s.laneMu.RUnlock()
 
-	// Auto-shrink extra WhyTLS pool connections (>1) when completely idle for >45s.
-	if shrinkIdlePool && len(tlsCopy) > 1 {
+	// Always shrink extra WhyTLS pool connections (>1) once they carry zero streams for >35s
+	// (even while WhyUDP is busy), preserving only 1 silent warm standby WhyTLS lane.
+	if len(tlsCopy) > 1 {
 		for i := 1; i < len(tlsCopy); i++ {
-			if tlsCopy[i].IsHealthy() && tlsCopy[i].IdleDuration() > 45*time.Second {
+			if tlsCopy[i].IsHealthy() && tlsCopy[i].ActiveStreams() == 0 && tlsCopy[i].DataIdleDuration() > 35*time.Second {
 				_ = tlsCopy[i].Close()
 			}
 		}
@@ -446,20 +454,13 @@ func (s *Session) OpenTCPConn(ctx context.Context, targetAddr string) (ProxyConn
 		return nil, err
 	}
 
-	// 3. Hybrid 2.0 (both WhyUDP BBRv2/Brutal and WhyTLS BBR pool are healthy!):
+	// 3. Hybrid Single-Primary + Instant Failover (low dual-plane correlation):
+	//    - Normally route 100% of flows over WhyUDP while WhyTLS stays on 1 silent warm standby.
+	//    - If WhyUDP trips the RTT-inflation melt-breaker (e.g. peak-hour ISP UDP QoS) or fails
+	//      to open a stream, switch cleanly to the WhyTLS 1-to-1 pool with 0ms failover.
 	tScore := tl.Score()
 	uScore := ul.Score()
-	useNativeUDP := true
-	if uScore > tScore*1.8 {
-		// RTT-inflation melt-breaker (e.g. peak-hour ISP UDP QoS): route cleanly to WhyTLS!
-		useNativeUDP = false
-	} else if !s.brutalActive && s.ActiveStreamCount() >= 2 {
-		// Multi-stream concurrency (disabled when Brutal is active so Brutal UDP
-		// does not starve concurrent WhyTLS TCP flows on the same physical bottleneck):
-		if s.hybridRR.Add(1)%10 >= 7 {
-			useNativeUDP = false
-		}
-	}
+	useNativeUDP := uScore <= tScore*1.8
 
 	if useNativeUDP {
 		conn, err := s.openNativeQUICStream(ctx, ul, targetAddr)

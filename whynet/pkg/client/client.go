@@ -122,20 +122,19 @@ func (c *Client) onLaneEnded(kind transport.LaneKind) {
 }
 
 // MaybeScaleWhyTLSPool asynchronously grows the warm WhyTLS connection pool (up to 8 lanes)
-// targeting 1-to-1 stream isolation (AnyTLS-style) to eliminate TCP-over-TCP HoL blocking.
+// targeting 1-to-1 stream isolation (AnyTLS-style) ONLY when WhyTLS is actively carrying
+// streams (e.g. tls mode, UDP unavailable, or RTT-inflation melt-breaker). When WhyUDP is
+// serving all traffic in hybrid mode, WhyTLS strictly stays at 1 silent warm standby lane.
 func (c *Client) MaybeScaleWhyTLSPool() {
 	tlsCount := c.session.TLSLaneCount()
 	if tlsCount == 0 || tlsCount >= transport.MaxTLSPoolSize {
 		return
 	}
-	active := c.session.ActiveStreamCount()
-	_, udpSt := c.session.LaneSnapshot()
-	// 1-to-1 isolation when using WhyTLS (tls mode or UDP unavailable); scale on demand in hybrid.
-	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount
-	if !needScale && active >= tlsCount*2 {
-		needScale = true
+	framedActive := c.session.FramedStreamCount()
+	if framedActive == 0 || framedActive < tlsCount {
+		return
 	}
-	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
+	if !c.scalingTLS.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
