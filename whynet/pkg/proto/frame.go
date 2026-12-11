@@ -16,12 +16,13 @@ import (
 
 const (
 	Version1 byte = 0x01
+	Version2 byte = 0x02
 
 	HeaderSize         = 15
 	MaxPayloadSize     = 256 * 1024 // 256 KiB per frame
 	SessionIDSize      = 16
 	AuthBucketSec      = 30
-	AuthMaxSkewBuckets = 2880 // ±24h clock-skew tolerance for LXC/NAT VPS containers without NTP
+	AuthMaxSkewBuckets = 2880 // ±24h fallback tolerance only if UTC clock calibration unavailable
 )
 
 // Frame types.
@@ -36,6 +37,7 @@ const (
 	TypePing     byte = 0x08
 	TypePong     byte = 0x09
 	TypeUDPData  byte = 0x0A
+	TypePad      byte = 0x0B // Decoy chaff/padding frame (discarded by receiver)
 )
 
 // Frame flags.
@@ -43,6 +45,7 @@ const (
 	FlagDup      byte = 0x01 // Redundant copy sent simultaneously on another lane
 	FlagHighPrio byte = 0x02 // High-priority latency-sensitive frame
 	FlagEOF      byte = 0x04 // Stream EOF hint
+	FlagPadded   byte = 0x08 // Payload carries [2B padLen][realPayload][padLen random bytes]
 )
 
 // Address encoding types (SOCKS5 compatible).
@@ -120,7 +123,7 @@ func WriteFrame(w io.Writer, f *Frame) error {
 	}
 	ver := f.Version
 	if ver == 0 {
-		ver = Version1
+		ver = Version2
 	}
 	var hdr [HeaderSize]byte
 	hdr[0] = ver
@@ -144,7 +147,7 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
-	if hdr[0] != Version1 {
+	if hdr[0] != Version1 && hdr[0] != Version2 {
 		return nil, fmt.Errorf("unsupported whynet version: 0x%02x", hdr[0])
 	}
 	length := binary.BigEndian.Uint32(hdr[11:15])
@@ -158,10 +161,19 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 			return nil, err
 		}
 	}
+	flags := hdr[2]
+	if flags&FlagPadded != 0 {
+		unwrapped, err := UnwrapPaddedPayload(payload)
+		if err != nil {
+			return nil, err
+		}
+		payload = unwrapped
+		flags &^= FlagPadded
+	}
 	return &Frame{
 		Version:  hdr[0],
 		Type:     hdr[1],
-		Flags:    hdr[2],
+		Flags:    flags,
 		StreamID: binary.BigEndian.Uint32(hdr[3:7]),
 		Seq:      binary.BigEndian.Uint32(hdr[7:11]),
 		Payload:  payload,

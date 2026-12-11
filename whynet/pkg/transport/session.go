@@ -135,51 +135,80 @@ func (s *Session) AttachLane(lane *Lane) {
 	}
 }
 
-// StartProbing launches active RTT/jitter probing and fast silent-lane failover reaping.
+// StartProbing launches jittered RTT/jitter probing and silent-lane failover reaping.
+// Randomized intervals + padded PING/PONG eliminate fixed-cadence beacon fingerprints.
 func (s *Session) StartProbing(interval time.Duration) {
 	if interval <= 0 {
-		interval = 2 * time.Second
-	}
-	silentTimeout := interval * 3
-	if silentTimeout < 6*time.Second {
-		silentTimeout = 6 * time.Second
+		interval = 3 * time.Second
 	}
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		// Probe immediately once after attach.
-		s.probeAllLanes(silentTimeout)
+		// Initial RTT sample after a short random jitter (100-400ms).
+		initWait := time.Duration(100+proto.RandIntn(300)) * time.Millisecond
+		t := time.NewTimer(initWait)
+		select {
+		case <-s.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		s.probeAllLanes(10*time.Second, 0)
+
 		for {
+			s.streamMu.RLock()
+			active := len(s.streams) > 0
+			s.streamMu.RUnlock()
+
+			var nextWait, minIdle, silentTimeout time.Duration
+			if active {
+				// Active browsing: jittered 2.5s..5.5s, only probe if lane idle >= 2.5s.
+				nextWait = time.Duration(2500+proto.RandIntn(3000)) * time.Millisecond
+				minIdle = 2500 * time.Millisecond
+				silentTimeout = 10 * time.Second
+			} else {
+				// Completely idle: jittered 8s..16s backoff to save battery & stay quiet.
+				nextWait = time.Duration(8000+proto.RandIntn(8000)) * time.Millisecond
+				minIdle = 7 * time.Second
+				silentTimeout = 28 * time.Second
+			}
+
+			timer := time.NewTimer(nextWait)
 			select {
 			case <-s.ctx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
-				s.probeAllLanes(silentTimeout)
+			case <-timer.C:
+				s.probeAllLanes(silentTimeout, minIdle)
 			}
 		}
 	}()
 }
 
-func (s *Session) probeAllLanes(silentTimeout time.Duration) {
+func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration) {
 	s.laneMu.RLock()
 	lanes := []*Lane{s.tlsLane, s.udpLane}
 	s.laneMu.RUnlock()
 
-	var ts [8]byte
-	binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
-	ping := &proto.Frame{
-		Version: proto.Version1,
-		Type:    proto.TypePing,
-		Flags:   proto.FlagHighPrio,
-		Payload: ts[:],
-	}
 	for _, l := range lanes {
 		if !l.IsHealthy() {
 			continue
 		}
-		if l.IdleDuration() > silentTimeout {
+		idle := l.IdleDuration()
+		if idle > silentTimeout {
 			_ = l.Close()
 			continue
+		}
+		// Skip PING while real traffic is already proving liveness!
+		if minIdle > 0 && idle < minIdle {
+			continue
+		}
+		var ts [8]byte
+		binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+		padLen := 24 + proto.RandIntn(73) // 24..96 random bytes
+		ping := &proto.Frame{
+			Version: proto.Version2,
+			Type:    proto.TypePing,
+			Flags:   proto.FlagHighPrio | proto.FlagPadded,
+			Payload: proto.WrapPaddedPayload(ts[:], padLen),
 		}
 		if err := l.WriteFrame(ping); err != nil {
 			_ = l.Close()
@@ -258,15 +287,16 @@ func (s *Session) OpenTCP(ctx context.Context, targetAddr string) (*Stream, erro
 	s.streams[id] = st
 	s.streamMu.Unlock()
 
+	openPad := 32 + proto.RandIntn(129) // 32..160 random bytes to mask stream-open size
 	openFrame := &proto.Frame{
-		Version:  proto.Version1,
+		Version:  proto.Version2,
 		Type:     proto.TypeOpenTCP,
-		Flags:    proto.FlagHighPrio,
+		Flags:    proto.FlagHighPrio | proto.FlagPadded,
 		StreamID: id,
 		Seq:      0,
-		Payload:  encoded,
+		Payload:  proto.WrapPaddedPayload(encoded, openPad),
 	}
-	if err := s.sendFrame(ctx, openFrame, true); err != nil {
+	if err := s.sendFrame(ctx, openFrame, false); err != nil {
 		s.removeStream(id)
 		return nil, err
 	}
@@ -379,12 +409,10 @@ func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, raceEligible bo
 
 	// Both TLS and UDP lanes are healthy!
 
-	// 4. Race mode OR Hybrid small-packet/control zero-jitter racing.
-	shouldRace := s.Mode == proto.ModeRace ||
-		(s.Mode == proto.ModeHybrid && (raceEligible || len(f.Payload) <= SmallPacketRaceThreshold))
-
-	if shouldRace {
-		// Send primary on faster-scoring lane, redundant copy on secondary lane.
+	// 4. Race mode: explicit dual-path redundancy for extreme packet-loss networks.
+	// In hybrid mode we intentionally avoid dual-sending every small packet so passive
+	// DPI cannot correlate identical simultaneous TCP+UDP traffic bursts.
+	if s.Mode == proto.ModeRace {
 		primary, secondary := ul, tl
 		if tl.Score() < ul.Score() {
 			primary, secondary = tl, ul
@@ -399,13 +427,14 @@ func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, raceEligible bo
 		return err1
 	}
 
-	// 5. Hybrid per-stream lane affinity (prevents silent-drop cross-lane ReorderBuffer stalls)
-	// with automatic instant failover to the surviving lane!
+	// 5. Hybrid Smart Primary / Warm-Standby scheduling:
+	// - Per-stream lane affinity prevents cross-lane ReorderBuffer stalls
+	// - Automatic QoS evasion shifts new streams away from throttled UDP -> TCP
+	// - Instant zero-drop failover to the surviving lane on any write error!
 	primary, secondary := s.pickLaneForFrame(tl, ul, f.StreamID)
 	if err := primary.WriteFrame(f); err == nil {
 		return nil
 	}
-	// Instant zero-drop failover to surviving lane!
 	return secondary.WriteFrame(f)
 }
 
@@ -436,16 +465,22 @@ func (s *Session) pickWeightedLane(tl, ul *Lane) (primary, secondary *Lane) {
 	tScore := tl.Score()
 	uScore := ul.Score()
 
-	// Inverse-cost weighting: faster / less congested lane gets proportionally more chunks,
-	// while still utilizing both lanes to aggregate throughput.
+	// Automatic ISP UDP-QoS evasion: if UDP latency/jitter degrades > 1.8x TCP,
+	// route new streams cleanly over TCP until UDP recovers.
+	if uScore > tScore*1.8 {
+		return tl, ul
+	}
+	// When both are healthy, prefer UDP/QUIC (no TCP HoL blocking) ~75% while still
+	// letting TCP share concurrent streams cleanly without unnatural double-flooding.
+	if tScore > uScore*1.8 {
+		return ul, tl
+	}
 	total := tScore + uScore
-	// Fraction assigned to UDP = tScore / (tScore + uScore), clamped to [15%, 85%]
-	// unless one lane is >4x slower (then 90/10).
 	udpWeight := int((tScore / total) * 100.0)
-	if udpWeight < 10 {
-		udpWeight = 10
-	} else if udpWeight > 90 {
-		udpWeight = 90
+	if udpWeight < 20 {
+		udpWeight = 20
+	} else if udpWeight > 80 {
+		udpWeight = 80
 	}
 
 	slot := int(s.stripeCounter.Add(1) % 100)
@@ -498,13 +533,18 @@ func (s *Session) datagramReadLoop(lane *Lane) {
 func (s *Session) dispatchFrame(lane *Lane, f *proto.Frame) {
 	switch f.Type {
 	case proto.TypePing:
+		padLen := 24 + proto.RandIntn(73)
 		pong := &proto.Frame{
-			Version: proto.Version1,
+			Version: proto.Version2,
 			Type:    proto.TypePong,
-			Flags:   proto.FlagHighPrio,
-			Payload: f.Payload,
+			Flags:   proto.FlagHighPrio | proto.FlagPadded,
+			Payload: proto.WrapPaddedPayload(f.Payload, padLen),
 		}
 		_ = lane.WriteFrame(pong)
+
+	case proto.TypePad:
+		// Decoy chaff frame — intentionally discarded.
+		return
 
 	case proto.TypePong:
 		if len(f.Payload) == 8 {
@@ -605,13 +645,14 @@ func (s *Session) sendOpenAck(streamID uint32, dialErr error) {
 		}
 		payload = append([]byte{1}, []byte(msg)...)
 	}
+	ackPad := 32 + proto.RandIntn(129)
 	_ = s.sendFrame(s.ctx, &proto.Frame{
-		Version:  proto.Version1,
+		Version:  proto.Version2,
 		Type:     proto.TypeOpenAck,
-		Flags:    proto.FlagHighPrio,
+		Flags:    proto.FlagHighPrio | proto.FlagPadded,
 		StreamID: streamID,
-		Payload:  payload,
-	}, true)
+		Payload:  proto.WrapPaddedPayload(payload, ackPad),
+	}, false)
 }
 
 // SendOpenAck lets the server TCP handler acknowledge a stream open request.
@@ -632,11 +673,12 @@ type Stream struct {
 	session *Session
 	rb      *proto.ReorderBuffer
 
-	writeMu   sync.Mutex
-	nextSeq   uint32
-	writeDone bool
-	closed    atomic.Bool
-	prefLane  atomic.Int32 // 0=unset, 1=TLS, 2=UDP
+	writeMu    sync.Mutex
+	nextSeq    uint32
+	framesSent uint32
+	writeDone  bool
+	closed     atomic.Bool
+	prefLane   atomic.Int32 // 0=unset, 1=TLS, 2=UDP
 
 	ackOnce   sync.Once
 	openAckCh chan error
@@ -703,13 +745,32 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 		seq := st.nextSeq
 		st.nextSeq++
+		fIdx := st.framesSent
+		st.framesSent++
+
+		flags := byte(0)
+		payload := chunk
+		// Anti-TLS-in-TLS Smart Padding (AnyTLS-inspired):
+		// Only shape the first 8 frames of each stream where inner TLS ClientHello/ServerHello
+		// handshakes live; frames 9+ run with ZERO padding for full wire-speed bulk throughput!
+		if fIdx < 8 && chunkLen >= 160 && chunkLen <= 2048 {
+			var padLen int
+			if chunkLen <= 900 {
+				padLen = 64 + proto.RandIntn(257) // 64..320 random bytes
+			} else {
+				padLen = 32 + proto.RandIntn(113) // 32..144 random bytes (MTU-friendly for QUIC)
+			}
+			payload = proto.WrapPaddedPayload(chunk, padLen)
+			flags |= proto.FlagPadded
+		}
 
 		f := &proto.Frame{
-			Version:  proto.Version1,
+			Version:  proto.Version2,
 			Type:     proto.TypeData,
+			Flags:    flags,
 			StreamID: st.ID,
 			Seq:      seq,
-			Payload:  chunk,
+			Payload:  payload,
 		}
 		if err := st.session.sendFrame(st.session.ctx, f, false); err != nil {
 			return written, fmt.Errorf("whynet stream %d write: %w", st.ID, err)

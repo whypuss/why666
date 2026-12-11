@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,7 +37,8 @@ type LaneStats struct {
 type Lane struct {
 	Kind     LaneKind
 	rwc      io.ReadWriteCloser
-	quicConn *quic.Conn // Optional: non-nil for QUIC/UDP lanes to enable RFC 9221 Datagrams
+	quicConn *quic.Conn     // Optional: non-nil for QUIC/UDP lanes to enable RFC 9221 Datagrams
+	pktConn  net.PacketConn // Optional: owned client UDP PacketConn closed on lane teardown
 
 	writeMu sync.Mutex
 
@@ -80,6 +82,13 @@ func (l *Lane) MarkUnhealthy() {
 	}
 }
 
+// SetPacketConn attaches an owned client PacketConn to be closed when the lane closes.
+func (l *Lane) SetPacketConn(pc net.PacketConn) {
+	if l != nil {
+		l.pktConn = pc
+	}
+}
+
 func (l *Lane) Close() error {
 	if l == nil {
 		return nil
@@ -91,6 +100,9 @@ func (l *Lane) Close() error {
 	err := l.rwc.Close()
 	if l.quicConn != nil {
 		_ = l.quicConn.CloseWithError(0, "lane closed")
+	}
+	if l.pktConn != nil {
+		_ = l.pktConn.Close()
 	}
 	return err
 }
@@ -117,7 +129,7 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 
 	l.writeMu.Lock()
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
 	}
 	err := proto.WriteFrame(l.rwc, f)
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
@@ -235,13 +247,16 @@ func (l *Lane) Stats() LaneStats {
 	}
 }
 
-// DefaultQUICConfig returns a high-throughput QUIC configuration tuned for
-// high-BDP and lossy links (large receive windows, RFC 9221 datagrams, keepalive).
+// DefaultQUICConfig returns a high-throughput, stealth-tuned QUIC configuration:
+// - InitialPacketSize 1200 fits cleanly inside 1500 MTU with our 19-byte StealthPacketConn wrapper
+// - Large receive windows (8-64 MiB) maximize international high-BDP throughput
+// - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
 func DefaultQUICConfig() *quic.Config {
 	return &quic.Config{
 		HandshakeIdleTimeout:           10 * time.Second,
-		MaxIdleTimeout:                 45 * time.Second,
-		KeepAlivePeriod:                10 * time.Second,
+		MaxIdleTimeout:                 60 * time.Second,
+		KeepAlivePeriod:                0,
+		InitialPacketSize:              1200,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,  // 8 MiB
 		MaxStreamReceiveWindow:         32 * 1024 * 1024, // 32 MiB
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024, // 16 MiB

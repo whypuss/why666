@@ -3,7 +3,6 @@ package client
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -187,7 +186,7 @@ connected:
 		}(remaining)
 	}
 
-	c.session.StartProbing(2 * time.Second)
+	c.session.StartProbing(3 * time.Second)
 	if wantTLS {
 		go c.redialLoop(transport.LaneTLS, c.redialTLSCh)
 		if tlsErr != nil {
@@ -256,33 +255,37 @@ func (b *bufferedTLSConn) Read(p []byte) (int, error) {
 }
 
 func (c *Client) dialAndAttachTLS(ctx context.Context) error {
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second},
-		Config:    proto.BuildClientTLSConfig(c.cfg.SNI, c.cfg.Insecure, c.cfg.PinSHA256, []string{"whynet", "http/1.1"}),
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", c.cfg.Server)
+	rawDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}
+	rawConn, err := rawDialer.DialContext(ctx, "tcp", c.cfg.Server)
 	if err != nil {
+		return err
+	}
+	conn, err := proto.DialStealthTLS(ctx, rawConn, c.cfg.SNI, c.cfg.Token, c.cfg.Insecure, c.cfg.PinSHA256)
+	if err != nil {
+		_ = rawConn.Close()
 		return err
 	}
 
 	bucket := proto.CurrentAuthBucket(time.Now())
 	digest := proto.AuthDigest(c.cfg.Token, c.session.ID, bucket)
+	hello := proto.HelloPayload{
+		SessionID:  c.session.ID,
+		TimeBucket: bucket,
+		AuthDigest: digest,
+		Mode:       c.cfg.Mode,
+		UpMbps:     c.cfg.UpMbps,
+		DownMbps:   c.cfg.DownMbps,
+	}
 	req := fmt.Sprintf(
-		"POST /whynet/v1 HTTP/1.1\r\n"+
+		"POST /api/v2/sync HTTP/1.1\r\n"+
 			"Host: %s\r\n"+
-			"Upgrade: whynet\r\n"+
-			"Connection: Upgrade\r\n"+
-			"X-WhyNet-Session: %s\r\n"+
-			"X-WhyNet-Auth: %s\r\n"+
-			"X-WhyNet-Mode: %s\r\n"+
-			"X-WhyNet-Up: %d\r\n"+
-			"X-WhyNet-Down: %d\r\n\r\n",
+			"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"+
+			"Content-Type: application/octet-stream\r\n"+
+			"X-Session-Token: %s\r\n"+
+			"X-Request-Padding: %s\r\n\r\n",
 		c.cfg.SNI,
-		c.session.IDHex(),
-		hex.EncodeToString(digest[:]),
-		c.cfg.Mode,
-		c.cfg.UpMbps,
-		c.cfg.DownMbps,
+		hex.EncodeToString(proto.EncodeHello(hello)),
+		proto.RandHex(16+proto.RandIntn(48)),
 	)
 
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
@@ -290,16 +293,16 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 		_ = conn.Close()
 		return err
 	}
-	br := bufio.NewReaderSize(conn, 16*1024)
+	br := bufio.NewReaderSize(conn, 64*1024)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		_ = conn.Close()
 		return err
 	}
 	_ = conn.SetDeadline(time.Time{})
-	if resp.StatusCode != http.StatusSwitchingProtocols {
+	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return fmt.Errorf("tls upgrade rejected: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("tls stealth handshake rejected: HTTP %d", resp.StatusCode)
 	}
 
 	lane := transport.NewLane(transport.LaneTLS, &bufferedTLSConn{Conn: conn, br: br}, nil)
@@ -308,15 +311,36 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 }
 
 func (c *Client) dialAndAttachUDP(ctx context.Context) error {
-	tlsConf := proto.BuildClientTLSConfig(c.cfg.SNI, c.cfg.Insecure, c.cfg.PinSHA256, []string{"h3", "whynet"})
-	qconn, err := quic.DialAddr(ctx, c.cfg.EffectiveUDPServer(), tlsConf, transport.DefaultQUICConfig())
+	raddr, err := net.ResolveUDPAddr("udp", c.cfg.EffectiveUDPServer())
 	if err != nil {
+		return err
+	}
+	network := "udp4"
+	if raddr.IP != nil && raddr.IP.To4() == nil {
+		network = "udp6"
+	}
+	rawUDP, err := net.ListenUDP(network, nil)
+	if err != nil {
+		rawUDP, err = net.ListenUDP("udp", nil)
+		if err != nil {
+			return err
+		}
+	}
+	_ = rawUDP.SetReadBuffer(7 * 1024 * 1024)
+	_ = rawUDP.SetWriteBuffer(7 * 1024 * 1024)
+
+	stealthPC := proto.NewStealthPacketConn(rawUDP, c.cfg.Token, false)
+	tlsConf := proto.BuildClientTLSConfig(c.cfg.SNI, c.cfg.Insecure, c.cfg.PinSHA256, []string{"h3"})
+	qconn, err := quic.Dial(ctx, stealthPC, raddr, tlsConf, transport.DefaultQUICConfig())
+	if err != nil {
+		_ = rawUDP.Close()
 		return err
 	}
 
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = qconn.CloseWithError(1, "open stream failed")
+		_ = qconn.CloseWithError(0, "")
+		_ = rawUDP.Close()
 		return err
 	}
 
@@ -331,23 +355,28 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		DownMbps:   c.cfg.DownMbps,
 	}
 
+	helloPad := 32 + proto.RandIntn(97)
 	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
 	if err := proto.WriteFrame(stream, &proto.Frame{
-		Version: proto.Version1,
+		Version: proto.Version2,
 		Type:    proto.TypeHello,
-		Payload: proto.EncodeHello(hello),
+		Flags:   proto.FlagPadded,
+		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
 	}); err != nil {
-		_ = qconn.CloseWithError(2, "write hello failed")
+		_ = qconn.CloseWithError(0, "")
+		_ = rawUDP.Close()
 		return err
 	}
 	ack, err := proto.ReadFrame(stream)
 	_ = stream.SetDeadline(time.Time{})
 	if err != nil || ack.Type != proto.TypeHelloAck {
-		_ = qconn.CloseWithError(3, "invalid hello ack")
+		_ = qconn.CloseWithError(0, "")
+		_ = rawUDP.Close()
 		return errors.New("quic hello authentication rejected")
 	}
 
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
+	lane.SetPacketConn(rawUDP)
 	c.session.AttachLane(lane)
 	return nil
 }

@@ -1,0 +1,641 @@
+package proto
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	utls "github.com/metacubex/utls"
+)
+
+const (
+	// StealthUDPHeaderSize is the fixed outer framing overhead of StealthPacketConn:
+	// [1B QUIC-like short header][8B salt][8B MAC tag][2B masked orig length].
+	StealthUDPHeaderSize = 19
+
+	// MaxStealthUDPPacketSize caps the outer UDP datagram size we construct so we stay
+	// comfortably below standard 1400-1500 byte mobile/PPPoE MTUs.
+	MaxStealthUDPPacketSize = 1320
+)
+
+// ReplayCache is a bounded, lock-safe TTL replay detector used to reject GFW active
+// replay probes on both TCP ClientHello SessionIDs and UDP QUIC Initial packets.
+type ReplayCache struct {
+	mu      sync.Mutex
+	ttlSec  int64
+	maxSize int
+	seen    map[[16]byte]int64
+}
+
+func NewReplayCache(ttl time.Duration, maxSize int) *ReplayCache {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if maxSize <= 0 {
+		maxSize = 65536
+	}
+	return &ReplayCache{
+		ttlSec:  int64(ttl.Seconds()),
+		maxSize: maxSize,
+		seen:    make(map[[16]byte]int64, 1024),
+	}
+}
+
+// CheckAndAdd returns true if nonce has not been seen within the TTL window,
+// and records it atomically. Returns false on replay.
+func (rc *ReplayCache) CheckAndAdd(nonce []byte, nowUnix int64) bool {
+	if rc == nil {
+		return true
+	}
+	var key [16]byte
+	copy(key[:], nonce)
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if exp, exists := rc.seen[key]; exists && exp > nowUnix {
+		return false
+	}
+	if len(rc.seen) >= rc.maxSize {
+		for k, exp := range rc.seen {
+			if exp <= nowUnix {
+				delete(rc.seen, k)
+			}
+		}
+		// If still full under flood, evict oldest quarter safely.
+		if len(rc.seen) >= rc.maxSize {
+			removed := 0
+			target := rc.maxSize / 4
+			for k := range rc.seen {
+				delete(rc.seen, k)
+				removed++
+				if removed >= target {
+					break
+				}
+			}
+		}
+	}
+	rc.seen[key] = nowUnix + rc.ttlSec
+	return true
+}
+
+// ClockCalibrator computes an in-memory virtual UTC offset using public HTTPS Date headers.
+// This allows unprivileged LXC/NAT VPS containers (which cannot change host system time)
+// to maintain tight anti-replay auth windows without breaking on drifted host clocks.
+type ClockCalibrator struct {
+	offsetNs   atomic.Int64
+	calibrated atomic.Bool
+}
+
+func NewClockCalibrator() *ClockCalibrator {
+	return &ClockCalibrator{}
+}
+
+func (cc *ClockCalibrator) Now() time.Time {
+	if cc == nil {
+		return time.Now()
+	}
+	return time.Now().Add(time.Duration(cc.offsetNs.Load()))
+}
+
+func (cc *ClockCalibrator) IsCalibrated() bool {
+	return cc != nil && cc.calibrated.Load()
+}
+
+func (cc *ClockCalibrator) Offset() time.Duration {
+	if cc == nil {
+		return 0
+	}
+	return time.Duration(cc.offsetNs.Load())
+}
+
+// Sync probes well-known HTTPS endpoints (HEAD only) to estimate UTC clock skew.
+func (cc *ClockCalibrator) Sync(ctx context.Context) (time.Duration, bool) {
+	if cc == nil {
+		return 0, false
+	}
+	hc := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	urls := []string{
+		"https://www.cloudflare.com/",
+		"https://www.apple.com/",
+		"https://www.microsoft.com/",
+	}
+	for _, u := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+		if err != nil {
+			continue
+		}
+		t0 := time.Now()
+		resp, err := hc.Do(req)
+		if err != nil {
+			continue
+		}
+		_ = resp.Body.Close()
+		dateHdr := resp.Header.Get("Date")
+		if dateHdr == "" {
+			continue
+		}
+		remoteTime, err := http.ParseTime(dateHdr)
+		if err != nil {
+			continue
+		}
+		mid := t0.Add(time.Since(t0) / 2)
+		off := remoteTime.Sub(mid)
+		// Ignore negligible <3s differences (HTTP Date has 1-second granularity).
+		if off > -3*time.Second && off < 3*time.Second {
+			off = 0
+		}
+		cc.offsetNs.Store(int64(off))
+		cc.calibrated.Store(true)
+		return off, true
+	}
+	return 0, false
+}
+
+// --- TCP Stealth Gate (REALITY-Style ClientHello SessionID Auth + Chrome uTLS) ---
+
+func deriveTCPGateKey(token string) [32]byte {
+	return sha256.Sum256([]byte("whynet-v2-tcp-gate:" + token))
+}
+
+func computeTCPGateTag(key []byte, nonce []byte, bucket int64) [16]byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(nonce)
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(bucket))
+	mac.Write(b[:])
+	sum := mac.Sum(nil)
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+// MakeStealthSessionID creates a 32-byte TLS 1.3 legacy_session_id that is
+// cryptographically indistinguishable from uniform random bytes to passive DPI,
+// while authenticating the client to the WhyNet TCP Stealth Gate before TLS termination.
+func MakeStealthSessionID(token string, now time.Time) ([32]byte, error) {
+	var sid [32]byte
+	if _, err := io.ReadFull(rand.Reader, sid[:16]); err != nil {
+		return sid, err
+	}
+	key := deriveTCPGateKey(token)
+	tag := computeTCPGateTag(key[:], sid[:16], CurrentAuthBucket(now))
+	copy(sid[16:32], tag[:])
+	return sid, nil
+}
+
+// VerifyStealthSessionID validates a 32-byte ClientHello SessionID against token,
+// checking the replay cache to defeat GFW ClientHello replay probing.
+func VerifyStealthSessionID(token string, sid [32]byte, now time.Time, tightWindow bool, rc *ReplayCache) bool {
+	key := deriveTCPGateKey(token)
+	nonce := sid[:16]
+	gotTag := sid[16:32]
+	cur := CurrentAuthBucket(now)
+
+	matched := false
+	// Fast path: ±3 minutes (±6 buckets).
+	for delta := int64(-6); delta <= 6; delta++ {
+		exp := computeTCPGateTag(key[:], nonce, cur+delta)
+		if subtle.ConstantTimeCompare(gotTag, exp[:]) == 1 {
+			matched = true
+			break
+		}
+	}
+	if !matched && !tightWindow {
+		// Fallback only when server could not calibrate UTC clock (e.g. offline LAN/LXC).
+		for delta := int64(7); delta <= AuthMaxSkewBuckets; delta++ {
+			expPos := computeTCPGateTag(key[:], nonce, cur+delta)
+			if subtle.ConstantTimeCompare(gotTag, expPos[:]) == 1 {
+				matched = true
+				break
+			}
+			expNeg := computeTCPGateTag(key[:], nonce, cur-delta)
+			if subtle.ConstantTimeCompare(gotTag, expNeg[:]) == 1 {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return false
+	}
+	return rc.CheckAndAdd(nonce, now.Unix())
+}
+
+// ReadTLSClientHelloRecord reads the initial TLS ClientHello record from conn without
+// terminating TLS, returning the exact raw bytes so unauthorized traffic can be
+// transparently spliced to the real SNI target (REALITY-grade active-probing defense).
+func ReadTLSClientHelloRecord(r io.Reader) (raw []byte, sid [32]byte, hasSID bool, err error) {
+	var recHdr [5]byte
+	if _, err = io.ReadFull(r, recHdr[:]); err != nil {
+		return nil, sid, false, err
+	}
+	// Must be TLS Handshake record (0x16) with major version 0x03.
+	if recHdr[0] != 0x16 || recHdr[1] != 0x03 {
+		return recHdr[:], sid, false, nil
+	}
+	recLen := int(binary.BigEndian.Uint16(recHdr[3:5]))
+	if recLen <= 0 || recLen > 16384 {
+		return recHdr[:], sid, false, nil
+	}
+	raw = make([]byte, 5+recLen)
+	copy(raw[:5], recHdr[:])
+	if _, err = io.ReadFull(r, raw[5:]); err != nil {
+		return raw[:5], sid, false, err
+	}
+	// Handshake header: [5]=0x01 (ClientHello), [6..8]=len, [9..10]=version,
+	// [11..42]=random(32), [43]=session_id_len, [44..75]=session_id(32).
+	if len(raw) >= 76 && raw[5] == 0x01 && raw[43] == 32 {
+		copy(sid[:], raw[44:76])
+		hasSID = true
+	}
+	return raw, sid, hasSID, nil
+}
+
+// DialStealthTLS performs a Chrome uTLS TLS 1.3 handshake over rawConn with the
+// hidden 32-byte Stealth SessionID and ZERO custom ALPN strings ("h2", "http/1.1" only).
+func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+	cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinSHA256), ":", ""))
+	uCfg := &utls.Config{
+		ServerName: sni,
+		MinVersion: utls.VersionTLS13,
+	}
+	if cleanPin != "" {
+		uCfg.InsecureSkipVerify = true
+		uCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("peer presented no certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			got := hex.EncodeToString(sum[:])
+			if got != cleanPin {
+				return fmt.Errorf("certificate pinSHA256 mismatch: got %s, want %s", got, cleanPin)
+			}
+			return nil
+		}
+	} else if insecure {
+		uCfg.InsecureSkipVerify = true
+	}
+
+	uconn := utls.UClient(rawConn, uCfg, utls.HelloChrome_Auto)
+	if err := uconn.BuildHandshakeState(); err != nil {
+		return nil, fmt.Errorf("utls build state: %w", err)
+	}
+	sid, err := MakeStealthSessionID(token, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("stealth sid: %w", err)
+	}
+	uconn.HandshakeState.Hello.SessionId = sid[:]
+	if err := uconn.MarshalClientHello(); err != nil {
+		return nil, fmt.Errorf("utls marshal hello: %w", err)
+	}
+	if err := uconn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return uconn, nil
+}
+
+// --- UDP Stealth PacketConn (QUIC 1-RTT Masking + Zero-Response Silent Drop) ---
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65536)
+		return &b
+	},
+}
+
+// StealthPacketConn wraps a net.PacketConn so that:
+//  1. Every outgoing UDP packet looks like an encrypted QUIC 1-RTT Short Header packet
+//     with a per-packet 8-byte salt and 8-byte MAC tag (19B overhead).
+//  2. QUIC Long Header packets (Initial/Handshake) are FULLY XOR-masked + randomly
+//     tail-padded, preventing passive DPI from decrypting RFC 9001 Initial packets
+//     (hiding SNI, ALPN, and certificates completely).
+//  3. QUIC 1-RTT bulk packets only mask their first 30 header bytes (no double-encryption
+//     of already AEAD-encrypted payloads!), keeping throughput ~99% of raw QUIC.
+//  4. On the server, ANY unauthenticated or replayed UDP probe is SILENTLY DROPPED
+//     before ever reaching quic-go, defeating active UDP/QUIC probing completely.
+type StealthPacketConn struct {
+	net.PacketConn
+	key        [32]byte
+	isServer   bool
+	replay     *ReplayCache
+	bootPrefix [4]byte
+	bootMask   [8]byte
+	saltSeq    atomic.Uint32
+}
+
+// NewStealthPacketConn wraps base with WhyNet v2 authenticated QUIC-masking obfuscation.
+func NewStealthPacketConn(base net.PacketConn, token string, isServer bool) *StealthPacketConn {
+	s := &StealthPacketConn{
+		PacketConn: base,
+		key:        sha256.Sum256([]byte("whynet-v2-udp-v1:" + token)),
+		isServer:   isServer,
+	}
+	if isServer {
+		s.replay = NewReplayCache(5*time.Minute, 65536)
+	}
+	_, _ = io.ReadFull(rand.Reader, s.bootPrefix[:])
+	_, _ = io.ReadFull(rand.Reader, s.bootMask[:])
+	return s
+}
+
+func (s *StealthPacketConn) SetReadBuffer(bytes int) error {
+	if c, ok := s.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return c.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (s *StealthPacketConn) SetWriteBuffer(bytes int) error {
+	if c, ok := s.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return c.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
+func (s *StealthPacketConn) nextSalt() [8]byte {
+	var salt [8]byte
+	copy(salt[0:4], s.bootPrefix[:])
+	binary.BigEndian.PutUint32(salt[4:8], s.saltSeq.Add(1))
+	for i := 0; i < 8; i++ {
+		salt[i] ^= s.bootMask[i]
+	}
+	return salt
+}
+
+func (s *StealthPacketConn) keystreamBlock(salt [8]byte, blockIdx uint32) [32]byte {
+	var in [32 + 8 + 4]byte
+	copy(in[0:32], s.key[:])
+	copy(in[32:40], salt[:])
+	binary.BigEndian.PutUint32(in[40:44], blockIdx)
+	return sha256.Sum256(in[:])
+}
+
+func (s *StealthPacketConn) computePacketTag(hdrByte byte, salt [8]byte, encLen uint16, maskedHead []byte, totalLen int) [8]byte {
+	h := sha256.New()
+	h.Write(s.key[:])
+	var meta [14]byte
+	meta[0] = 'M'
+	meta[1] = hdrByte
+	copy(meta[2:10], salt[:])
+	binary.BigEndian.PutUint16(meta[10:12], encLen)
+	binary.BigEndian.PutUint16(meta[12:14], uint16(totalLen))
+	h.Write(meta[:])
+	if len(maskedHead) > 48 {
+		maskedHead = maskedHead[:48]
+	}
+	h.Write(maskedHead)
+	sum := h.Sum(nil)
+	var tag [8]byte
+	copy(tag[:], sum[:8])
+	return tag
+}
+
+func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) > 65000 {
+		return 0, fmt.Errorf("whynet stealth udp packet too large: %d", len(p))
+	}
+
+	salt := s.nextSalt()
+	isLongHeader := (p[0] & 0x80) != 0
+
+	// Randomize QUIC Initial/Handshake packet sizes while respecting path MTU.
+	padLen := 0
+	if isLongHeader {
+		maxPad := MaxStealthUDPPacketSize - StealthUDPHeaderSize - len(p)
+		if maxPad > 64 {
+			maxPad = 64
+		}
+		if maxPad >= 16 {
+			padLen = 16 + int(salt[1])%(maxPad-15)
+		} else if maxPad > 0 {
+			padLen = maxPad
+		}
+	}
+
+	totalLen := StealthUDPHeaderSize + len(p) + padLen
+	bufPtr := udpBufPool.Get().(*[]byte)
+	out := (*bufPtr)[:totalLen]
+
+	// Byte 0: QUIC 1-RTT Short Header lookalike (01xxxxxx, Fixed Bit = 1).
+	hdrByte := byte(0x40 | (salt[0] & 0x3F))
+	out[0] = hdrByte
+	copy(out[1:9], salt[:])
+
+	ks0 := s.keystreamBlock(salt, 0)
+	encLen := uint16(len(p)) ^ binary.BigEndian.Uint16(ks0[0:2])
+	binary.BigEndian.PutUint16(out[17:19], encLen)
+
+	dstPayload := out[StealthUDPHeaderSize : StealthUDPHeaderSize+len(p)]
+	copy(dstPayload, p)
+
+	if isLongHeader {
+		// Full XOR mask for Initial/Handshake packets so SNI/ALPN/cert are 100% opaque.
+		n := len(dstPayload)
+		first := 30
+		if first > n {
+			first = n
+		}
+		for i := 0; i < first; i++ {
+			dstPayload[i] ^= ks0[2+i]
+		}
+		off := first
+		var blk uint32 = 1
+		for off < n {
+			ks := s.keystreamBlock(salt, blk)
+			blk++
+			lim := off + 32
+			if lim > n {
+				lim = n
+			}
+			for i := off; i < lim; i++ {
+				dstPayload[i] ^= ks[i-off]
+			}
+			off = lim
+		}
+		// Fill random-looking padding bytes from next keystream blocks (zero rand syscall).
+		padDst := out[StealthUDPHeaderSize+len(p):]
+		poff := 0
+		for poff < len(padDst) {
+			ks := s.keystreamBlock(salt, blk)
+			blk++
+			copied := copy(padDst[poff:], ks[:])
+			poff += copied
+		}
+	} else {
+		// 1-RTT bulk packet: mask only first 30 bytes (QUIC header/DCID/PN);
+		// payload is already AEAD-encrypted by QUIC TLS 1.3.
+		lim := 30
+		if lim > len(dstPayload) {
+			lim = len(dstPayload)
+		}
+		for i := 0; i < lim; i++ {
+			dstPayload[i] ^= ks0[2+i]
+		}
+	}
+
+	tag := s.computePacketTag(hdrByte, salt, encLen, dstPayload, totalLen)
+	copy(out[9:17], tag[:])
+
+	_, err := s.PacketConn.WriteTo(out, addr)
+	udpBufPool.Put(bufPtr)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	bufPtr := udpBufPool.Get().(*[]byte)
+	defer udpBufPool.Put(bufPtr)
+	raw := *bufPtr
+
+	for {
+		n, addr, err := s.PacketConn.ReadFrom(raw)
+		if err != nil {
+			return 0, addr, err
+		}
+		// Any short or malformed packet is silently dropped (zero response to probers).
+		if n < StealthUDPHeaderSize+1 {
+			continue
+		}
+
+		hdrByte := raw[0]
+		var salt [8]byte
+		copy(salt[:], raw[1:9])
+		gotTag := raw[9:17]
+		encLen := binary.BigEndian.Uint16(raw[17:19])
+
+		ks0 := s.keystreamBlock(salt, 0)
+		origLen := int(encLen ^ binary.BigEndian.Uint16(ks0[0:2]))
+		if origLen <= 0 || StealthUDPHeaderSize+origLen > n {
+			continue
+		}
+
+		maskedPayload := raw[StealthUDPHeaderSize : StealthUDPHeaderSize+origLen]
+		expTag := s.computePacketTag(hdrByte, salt, encLen, maskedPayload, n)
+		if subtle.ConstantTimeCompare(gotTag, expTag[:]) != 1 {
+			// Unauthenticated UDP probe -> silent drop!
+			continue
+		}
+
+		firstByte := maskedPayload[0] ^ ks0[2]
+		isLongHeader := (firstByte & 0x80) != 0
+		if s.isServer && isLongHeader {
+			if !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
+				// Replayed QUIC Initial probe -> silent drop!
+				continue
+			}
+		}
+
+		if origLen > len(p) {
+			origLen = len(p)
+		}
+		copy(p[:origLen], maskedPayload[:origLen])
+
+		if isLongHeader {
+			first := 30
+			if first > origLen {
+				first = origLen
+			}
+			for i := 0; i < first; i++ {
+				p[i] ^= ks0[2+i]
+			}
+			off := first
+			var blk uint32 = 1
+			for off < origLen {
+				ks := s.keystreamBlock(salt, blk)
+				blk++
+				lim := off + 32
+				if lim > origLen {
+					lim = origLen
+				}
+				for i := off; i < lim; i++ {
+					p[i] ^= ks[i-off]
+				}
+				off = lim
+			}
+		} else {
+			lim := 30
+			if lim > origLen {
+				lim = origLen
+			}
+			for i := 0; i < lim; i++ {
+				p[i] ^= ks0[2+i]
+			}
+		}
+
+		return origLen, addr, nil
+	}
+}
+
+// --- Smart Anti-TLS-in-TLS Padding Helpers ---
+
+// RandIntn returns a cryptographically seeded pseudo-random integer in [0, max).
+func RandIntn(max int) int {
+	if max <= 1 {
+		return 0
+	}
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	return int(binary.BigEndian.Uint16(b[:])) % max
+}
+
+// RandHex returns n random lowercase hex characters (2*bytes).
+func RandHex(numBytes int) string {
+	if numBytes <= 0 {
+		return ""
+	}
+	b := make([]byte, numBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// WrapPaddedPayload wraps data with [2B padLen][data][padLen random bytes].
+func WrapPaddedPayload(data []byte, padLen int) []byte {
+	if padLen <= 0 {
+		return data
+	}
+	if padLen > 4096 {
+		padLen = 4096
+	}
+	out := make([]byte, 2+len(data)+padLen)
+	binary.BigEndian.PutUint16(out[0:2], uint16(padLen))
+	copy(out[2:2+len(data)], data)
+	_, _ = rand.Read(out[2+len(data):])
+	return out
+}
+
+// UnwrapPaddedPayload strips padding added by WrapPaddedPayload in O(1).
+func UnwrapPaddedPayload(b []byte) ([]byte, error) {
+	if len(b) < 2 {
+		return nil, errors.New("padded payload too short")
+	}
+	padLen := int(binary.BigEndian.Uint16(b[0:2]))
+	if 2+padLen > len(b) {
+		return nil, fmt.Errorf("invalid padLen %d for payload len %d", padLen, len(b))
+	}
+	return b[2 : len(b)-padLen], nil
+}
