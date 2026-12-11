@@ -11,10 +11,11 @@ ai_export_json() {
 
     get_ip
 
-    local sb_running=false caddy_running=false argo_running=false
+    local sb_running=false caddy_running=false argo_running=false whynet_running=false
     _is_svc_running "$is_app" "$is_core_bin" && sb_running=true
     [[ $is_caddy ]] && _is_svc_running caddy "$is_caddy_bin" && caddy_running=true
     [[ -x $is_argo_bin ]] && _is_svc_running "$is_argo_service_name" "$is_argo_bin" && argo_running=true
+    [[ -x $is_whynet_bin ]] && _is_svc_running "$is_whynet_service_name" "$is_whynet_bin" && whynet_running=true
 
     local nodes_json="[]"
     local share_links_json="[]"
@@ -118,6 +119,37 @@ ai_export_json() {
         [[ $argo_link_plain ]] && share_links_json=$(jq --arg u "$argo_link_plain" '. + [$u]' <<<"$share_links_json")
     fi
 
+    local whynet_json="null"
+    if [[ -f $is_whynet_conf ]]; then
+        load whynet.sh
+        whynet_build_info >/dev/null 2>&1 || true
+        whynet_json=$(jq -n \
+            --argjson running "$whynet_running" \
+            --arg ver "${is_whynet_ver:-}" \
+            --arg mode "${whynet_cur_mode:-hybrid}" \
+            --arg addr "${whynet_cur_addr:-$ip}" \
+            --argjson port "${whynet_cur_port:-0}" \
+            --arg sni "${whynet_cur_sni:-}" \
+            --arg token "${whynet_cur_token:-}" \
+            --arg pin "${whynet_cur_pin:-}" \
+            --arg url "${whynet_url:-}" \
+            --arg cmd "${whynet_client_cmd:-}" \
+            '{
+                enabled: true,
+                running: $running,
+                version: $ver,
+                mode: $mode,
+                address: $addr,
+                port: $port,
+                sni: $sni,
+                token: $token,
+                pin_sha256: $pin,
+                url: $url,
+                client_cmd: $cmd
+            }')
+        [[ $whynet_url ]] && share_links_json=$(jq --arg u "$whynet_url" '. + [$u]' <<<"$share_links_json")
+    fi
+
     local os_pretty
     os_pretty=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"')
 
@@ -135,8 +167,10 @@ ai_export_json() {
         --argjson sb_ok "$sb_running" \
         --argjson caddy_ok "$caddy_running" \
         --argjson argo_ok "$argo_running" \
+        --argjson whynet_ok "$whynet_running" \
         --argjson nodes "$nodes_json" \
         --argjson argo "$argo_json" \
+        --argjson whynet "$whynet_json" \
         --argjson links "$share_links_json" \
         '{
             ok: true,
@@ -150,11 +184,13 @@ ai_export_json() {
                 services: {
                     sing_box: $sb_ok,
                     caddy: $caddy_ok,
-                    argo: $argo_ok
+                    argo: $argo_ok,
+                    whynet: $whynet_ok
                 }
             },
             nodes: $nodes,
             argo: $argo,
+            whynet: $whynet,
             share_links: $links
         }'
 }
@@ -162,6 +198,7 @@ ai_export_json() {
 ai_deploy() {
     local protocols_csv="" argo_mode="" argo_domain="" argo_token=""
     local argo_proto="http2" argo_backend="vmess"
+    local do_whynet=0 whynet_spec=""
     local do_bbr=0 do_json=0
 
     is_non_interactive=1
@@ -191,6 +228,15 @@ ai_deploy() {
         --argo-backend)
             argo_backend=$2
             shift 2
+            ;;
+        --whynet)
+            do_whynet=1
+            if [[ $2 && $2 != --* ]]; then
+                whynet_spec=$2
+                shift 2
+            else
+                shift 1
+            fi
             ;;
         --bbr)
             do_bbr=1
@@ -269,6 +315,19 @@ ai_deploy() {
         esac
     fi
 
+    if [[ $do_whynet -eq 1 ]]; then
+        load whynet.sh
+        local wn_parts=()
+        [[ $whynet_spec ]] && IFS=':' read -r -a wn_parts <<<"$whynet_spec"
+        is_dont_show_info=1
+        if [[ $do_json -eq 1 ]]; then
+            whynet_setup "${wn_parts[@]}" >/dev/null
+        else
+            whynet_setup "${wn_parts[@]}"
+        fi
+        is_dont_show_info=
+    fi
+
     if [[ $do_json -eq 1 ]]; then
         ai_export_json
     else
@@ -284,6 +343,10 @@ ai_deploy() {
             load argo.sh
             argo_info
         }
+        [[ -f $is_whynet_conf ]] && {
+            load whynet.sh
+            whynet_info
+        }
     fi
 }
 
@@ -295,7 +358,7 @@ ai_doctor() {
     if ! check_out=$("$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" 2>&1); then
         check_ok=false
     fi
-    local sb_ok=false caddy_ok=false argo_ok=false
+    local sb_ok=false caddy_ok=false argo_ok=false whynet_ok=false
     _is_svc_running "$is_app" "$is_core_bin" && sb_ok=true
     [[ $is_caddy ]] && _is_svc_running caddy "$is_caddy_bin" && caddy_ok=true
     if [[ -x $is_argo_bin ]] && _is_svc_running "$is_argo_service_name" "$is_argo_bin"; then
@@ -306,6 +369,7 @@ ai_doctor() {
             [[ $_abf && ! -f "$is_conf_dir/$_abf" ]] && argo_ok=false
         fi
     fi
+    [[ -x $is_whynet_bin ]] && _is_svc_running "$is_whynet_service_name" "$is_whynet_bin" && whynet_ok=true
 
     local bbr_cc
     bbr_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
@@ -324,6 +388,7 @@ ai_doctor() {
             --argjson sb_ok "$sb_ok" \
             --argjson caddy_ok "$caddy_ok" \
             --argjson argo_ok "$argo_ok" \
+            --argjson whynet_ok "$whynet_ok" \
             '{
                 ok: ($cfg_ok and $sb_ok),
                 script_version: $ver,
@@ -333,7 +398,7 @@ ai_doctor() {
                 config_count: $conf_count,
                 config_valid: $cfg_ok,
                 config_check_output: $cfg_msg,
-                services: {sing_box: $sb_ok, caddy: $caddy_ok, argo: $argo_ok}
+                services: {sing_box: $sb_ok, caddy: $caddy_ok, argo: $argo_ok, whynet: $whynet_ok}
             }'
     else
         msg "\n------------- why666 环境与配置体检 -------------"
@@ -346,6 +411,7 @@ ai_doctor() {
         msg "sing-box 服务:\t\t$([[ $sb_ok == true ]] && _green running || _red stopped)"
         msg "Caddy 服务:\t\t$([[ $caddy_ok == true ]] && _green running || _yellow inactive)"
         msg "CF Argo 服务:\t\t$([[ $argo_ok == true ]] && _green running || _yellow inactive)"
+        msg "WhyNet 服务:\t\t$([[ $whynet_ok == true ]] && _green running || _yellow inactive)"
         msg "------------------------------------------------\n"
     fi
 }

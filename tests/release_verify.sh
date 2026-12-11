@@ -41,7 +41,7 @@ tar --exclude='.git' --exclude='.github' --exclude='.wrangler' --exclude='tests'
 
 # Inspect tarball contents
 LIST="$(tar -tzf "$TARBALL")"
-for req in install.sh why666.sh src/init.sh src/core.sh src/ai.sh src/argo.sh README.md SKILL.md llms.txt LICENSE; do
+for req in install.sh why666.sh src/init.sh src/core.sh src/ai.sh src/argo.sh src/whynet.sh README.md SKILL.md llms.txt LICENSE; do
   printf '%s\n' "$LIST" | grep -qx "$req" || fail "Tarball missing required entry: $req"
 done
 for forbidden in .git .wrangler tests/ code.tar.gz; do
@@ -62,10 +62,22 @@ pass "code.tar.gz contents and unpacked script syntax verified"
 if [[ $DRY_RUN -eq 0 ]]; then
   mkdir -p "$OUT_DIR"
   cp "$TARBALL" "$OUT_DIR/code.tar.gz"
+  if command -v go >/dev/null 2>&1 && [[ -f whynet/go.mod ]]; then
+    echo "Building cross-platform WhyNet binaries (${VER})..."
+    (
+      cd whynet
+      CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o "$ROOT_DIR/$OUT_DIR/whynet-linux-amd64" ./cmd/whynet
+      CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o "$ROOT_DIR/$OUT_DIR/whynet-linux-arm64" ./cmd/whynet
+      CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o "$ROOT_DIR/$OUT_DIR/whynet-darwin-amd64" ./cmd/whynet
+      CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o "$ROOT_DIR/$OUT_DIR/whynet-darwin-arm64" ./cmd/whynet
+      CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o "$ROOT_DIR/$OUT_DIR/whynet-windows-amd64.exe" ./cmd/whynet
+    )
+    pass "Built 5 cross-platform WhyNet binaries into $OUT_DIR"
+  fi
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum code.tar.gz > SHA256SUMS.txt)
+    (cd "$OUT_DIR" && rm -f SHA256SUMS.txt && sha256sum code.tar.gz whynet-* 2>/dev/null > SHA256SUMS.txt || sha256sum code.tar.gz > SHA256SUMS.txt)
   else
-    (cd "$OUT_DIR" && shasum -a 256 code.tar.gz > SHA256SUMS.txt)
+    (cd "$OUT_DIR" && rm -f SHA256SUMS.txt && shasum -a 256 code.tar.gz whynet-* 2>/dev/null > SHA256SUMS.txt || shasum -a 256 code.tar.gz > SHA256SUMS.txt)
   fi
   pass "Wrote $OUT_DIR/code.tar.gz and $OUT_DIR/SHA256SUMS.txt"
 else

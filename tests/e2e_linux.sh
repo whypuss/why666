@@ -213,7 +213,24 @@ printf '%s' "$ARGO_JSON" | jq -e '.argo != null and .argo.enabled == true' >/dev
   || fail "Expected .argo.enabled == true after argo quick"
 pass "CF Argo quick tunnel config & JSON export verified"
 
+step "11. WhyNet dual-plane (TLS 1.3 + QUIC/UDP) hybrid protocol regression"
+if command -v go >/dev/null 2>&1 && [[ -f "$ROOT_DIR/whynet/go.mod" ]]; then
+  timeout 120 why666 add whynet 28443 hybrid www.cloudflare.com >/dev/null
+  why666 whynet status >/dev/null
+  why666 whynet url | grep -q '^whynet://' || fail "why666 whynet url invalid"
+  why666 whynet client | jq -e '.server | endswith(":28443")' >/dev/null || fail "why666 whynet client JSON invalid"
+  why666 whynet mode race >/dev/null
+  WN_JSON="$(why666 ai json)"
+  assert_json_clean "$WN_JSON" "yy ai json (after whynet)"
+  printf '%s' "$WN_JSON" | jq -e '.whynet != null and .whynet.enabled == true and .whynet.port == 28443 and .whynet.mode == "race"' >/dev/null \
+    || fail "Expected .whynet enabled/port/mode in ai json:\n$WN_JSON"
+  timeout 30 why666 whynet bench --mb 2 >/dev/null
+  pass "WhyNet setup, service, mode switch, AI JSON export & loopback benchmark verified"
+else
+  echo "[SKIP] Go toolchain unavailable on host; skipping live WhyNet compile step"
+fi
+
 echo ""
 echo "=================================================="
-echo "ALL LINUX E2E REGRESSION TESTS PASSED (10/10)"
+echo "ALL LINUX E2E REGRESSION TESTS PASSED (11/11)"
 echo "=================================================="

@@ -17,6 +17,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/whypuss/why666/main/install.
 
 ## Supported Highlights
 - **Core**: Official SagerNet/sing-box (>= 1.14.4), multi-config directory `/etc/why666/conf/*.json`
+- **WhyNet (Custom Hybrid Protocol)**: Dual-plane TLS 1.3 (TCP) + QUIC (UDP) on the same port (`why666 add whynet` / `--whynet`), supporting `hybrid`, `race`, `udp`, and `tls` modes with per-stream reordering/deduplication, anti-probing masquerade, and built-in SOCKS5/HTTP client (`whynet://` URI).
 - **Modern Protocols**: NaiveProxy (`naive` / `native`, H2 + H3/QUIC, built-in ACME), Snell v5/v6 (`snell`, traffic shaping mode), AnyTLS-REALITY (`anyreality`), VLESS-WS (`vless-ws`)
 - **Standard Protocols**: VLESS-REALITY, VLESS-HTTP2-REALITY, Hysteria2, TUIC, AnyTLS, Trojan, Shadowsocks 2022, VMess/VLESS/Trojan + WS/H2/HTTPUpgrade + Caddy Auto-TLS, Socks5, Direct
 - **CF Argo**: `why666 argo quick` (zero-domain temporary tunnel) & `why666 argo fixed <domain> <token>` (persistent tunnel), HTTP2/QUIC switchable

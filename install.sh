@@ -90,6 +90,7 @@ is_ai_argo_domain=${WHY666_ARGO_DOMAIN:-}
 is_ai_argo_token=${WHY666_ARGO_TOKEN:-}
 is_ai_argo_proto=${WHY666_ARGO_PROTO:-http2}
 is_ai_argo_backend=${WHY666_ARGO_BACKEND:-vmess}
+is_ai_whynet=${WHY666_WHYNET:-}
 is_ai_bbr=${WHY666_BBR:-}
 is_no_default=${WHY666_NO_DEFAULT:-}
 is_skip_dns_check=${WHY666_SKIP_DNS_CHECK:-}
@@ -213,7 +214,8 @@ Usage: $0 [options]
 
 AI / 无交互自动化部署选项:
   -y, --non-interactive           完全无交互模式 (适合 AI Agent / CI / 批量脚本)
-  --protocols <list>              逗号分隔协议列表, e.g., "reality,hy2,snell,naive:a.example.com"
+  --protocols <list>              逗号分隔协议列表, e.g., "whynet,reality,hy2,snell,naive:a.example.com"
+  --whynet [port:mode]            一键部署自研 WhyNet 混合加速协议 (TLS 1.3 + QUIC/UDP, 默认 auto:hybrid)
   --argo <mode>                   启用 CF Argo 隧道: quick | fixed
   --argo-domain <domain>          CF Argo 固定隧道域名 (配合 --argo fixed)
   --argo-token <token>            CF Argo 固定隧道 Token (配合 --argo fixed)
@@ -435,6 +437,15 @@ pass_args() {
             is_ai_argo_backend=$2
             shift 2
             ;;
+        --whynet)
+            if [[ $2 && $2 != --* ]]; then
+                is_ai_whynet=$2
+                shift 2
+            else
+                is_ai_whynet="auto:hybrid"
+                shift 1
+            fi
+            ;;
         --bbr)
             is_ai_bbr=1
             shift 1
@@ -485,7 +496,7 @@ main() {
     [[ -f $is_sh_bin && -d $is_core_dir/bin && -d $is_sh_dir && -d $is_conf_dir ]] && {
         if [[ $is_non_interactive ]]; then
             # In AI/non-interactive mode, allow passing directly to ai deploy if already installed
-            if [[ $is_ai_protocols || $is_ai_argo || $is_ai_bbr ]]; then
+            if [[ $is_ai_protocols || $is_ai_argo || $is_ai_whynet || $is_ai_bbr ]]; then
                 local _deploy_args=()
                 [[ $is_ai_protocols ]] && _deploy_args+=(--protocols "$is_ai_protocols")
                 [[ $is_ai_argo ]] && _deploy_args+=(--argo "$is_ai_argo")
@@ -493,6 +504,7 @@ main() {
                 [[ $is_ai_argo_token ]] && _deploy_args+=(--argo-token "$is_ai_argo_token")
                 [[ $is_ai_argo_proto ]] && _deploy_args+=(--argo-proto "$is_ai_argo_proto")
                 [[ $is_ai_argo_backend ]] && _deploy_args+=(--argo-backend "$is_ai_argo_backend")
+                [[ $is_ai_whynet ]] && _deploy_args+=(--whynet "$is_ai_whynet")
                 [[ $is_ai_bbr ]] && _deploy_args+=(--bbr)
                 [[ $is_skip_dns_check ]] && _deploy_args+=(--skip-dns-check)
                 [[ $is_json_out ]] && _deploy_args+=(--json)
@@ -613,8 +625,8 @@ main() {
     chmod +x "$is_core_bin" "$is_sh_bin" "$is_sh_short_bin"
 
     mkdir -p "$is_log_dir"
-    mkdir -m 700 -p "$is_core_dir" "$is_conf_dir" "$is_core_dir/argo" "$is_core_dir/acme"
-    chmod 700 "$is_core_dir" "$is_conf_dir" "$is_core_dir/argo" "$is_core_dir/acme"
+    mkdir -m 700 -p "$is_core_dir" "$is_conf_dir" "$is_core_dir/argo" "$is_core_dir/acme" "$is_core_dir/whynet"
+    chmod 700 "$is_core_dir" "$is_conf_dir" "$is_core_dir/argo" "$is_core_dir/acme" "$is_core_dir/whynet"
 
     msg ok "生成系统服务与主配置..."
     load systemd.sh
@@ -634,11 +646,11 @@ main() {
     chmod 600 "$is_config_json"
 
     # Handle post-install provisioning via installed why666 binary (full init.sh env)
-    if [[ $is_ai_protocols || $is_ai_argo || $is_ai_bbr || $is_json_out ]]; then
+    if [[ $is_ai_protocols || $is_ai_argo || $is_ai_whynet || $is_ai_bbr || $is_json_out ]]; then
         local _deploy_args=()
         if [[ $is_ai_protocols ]]; then
             _deploy_args+=(--protocols "$is_ai_protocols")
-        elif [[ ! $is_no_default && ! $is_ai_argo ]]; then
+        elif [[ ! $is_no_default && ! $is_ai_argo && ! $is_ai_whynet ]]; then
             _deploy_args+=(--protocols "$is_default_proto")
         fi
         [[ $is_ai_argo ]] && _deploy_args+=(--argo "$is_ai_argo")
@@ -646,6 +658,7 @@ main() {
         [[ $is_ai_argo_token ]] && _deploy_args+=(--argo-token "$is_ai_argo_token")
         [[ $is_ai_argo_proto ]] && _deploy_args+=(--argo-proto "$is_ai_argo_proto")
         [[ $is_ai_argo_backend ]] && _deploy_args+=(--argo-backend "$is_ai_argo_backend")
+        [[ $is_ai_whynet ]] && _deploy_args+=(--whynet "$is_ai_whynet")
         [[ $is_ai_bbr ]] && _deploy_args+=(--bbr)
         [[ $is_skip_dns_check ]] && _deploy_args+=(--skip-dns-check)
         [[ $is_json_out ]] && _deploy_args+=(--json)

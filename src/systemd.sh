@@ -100,6 +100,31 @@ EOF
         systemctl enable "$is_argo_service_name"
         systemctl daemon-reload
         ;;
+    whynet | $is_whynet_service_name)
+        cat >/lib/systemd/system/${is_whynet_service_name}.service <<EOF
+[Unit]
+Description=why666 WhyNet Dual-Plane Hybrid Accelerated Service
+Documentation=https://github.com/${is_sh_repo}
+After=network.target network-online.target
+
+[Service]
+Type=simple
+User=root
+NoNewPrivileges=true
+ExecStart=/bin/sh -c 'exec ${is_whynet_bin} server -c ${is_whynet_conf} >>${is_whynet_log} 2>&1'
+Restart=on-failure
+RestartSec=3s
+LimitNPROC=10000
+LimitNOFILE=1048576
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl enable "$is_whynet_service_name"
+        systemctl daemon-reload
+        ;;
     esac
 }
 
@@ -189,6 +214,30 @@ depend() {
 EOF
         chmod +x "/etc/init.d/${is_argo_service_name}"
         rc-update add "$is_argo_service_name" default
+        ;;
+    whynet | $is_whynet_service_name)
+        cat >/etc/init.d/${is_whynet_service_name} <<EOF
+#!/sbin/openrc-run
+
+name="why666-whynet"
+description="why666 WhyNet Dual-Plane Hybrid Accelerated Service"
+
+command="${is_whynet_bin}"
+command_args="server -c ${is_whynet_conf}"
+command_background=true
+pidfile="/run/\${RC_SVCNAME}.pid"
+output_log="${is_whynet_log}"
+error_log="${is_whynet_log}"
+
+supervisor=supervise-daemon
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+        chmod +x "/etc/init.d/${is_whynet_service_name}"
+        rc-update add "$is_whynet_service_name" default
         ;;
     esac
 }

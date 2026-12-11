@@ -120,6 +120,14 @@ is_argo_conf=$is_argo_dir/config.json
 is_argo_log=/var/log/$is_app/argo.log
 is_argo_service_name=${is_app}-argo
 is_argo_repo=cloudflare/cloudflared
+is_whynet_dir=$is_core_dir/whynet
+is_whynet_bin=$is_core_dir/bin/whynet
+is_whynet_conf=$is_whynet_dir/server.json
+is_whynet_cert=$is_whynet_dir/tls.cer
+is_whynet_key=$is_whynet_dir/tls.key
+is_whynet_log=/var/log/$is_app/whynet.log
+is_whynet_service_name=${is_app}-whynet
+is_whynet_repo=$author/$project
 is_log_dir=/var/log/$is_app
 is_sh_bin=/usr/local/bin/$is_app
 is_sh_short_bin=/usr/local/bin/yy
@@ -138,9 +146,11 @@ is_openrc=$(type -P rc-service)
 if [[ $is_systemd ]]; then
     is_caddy_service=$(systemctl list-units --full -all 2>/dev/null | grep caddy.service)
     is_argo_service=$(systemctl list-units --full -all 2>/dev/null | grep "${is_argo_service_name}.service")
+    is_whynet_service=$(systemctl list-units --full -all 2>/dev/null | grep "${is_whynet_service_name}.service")
 elif [[ $is_openrc ]]; then
     [[ -f /etc/init.d/caddy ]] && is_caddy_service=1
     [[ -f /etc/init.d/$is_argo_service_name ]] && is_argo_service=1
+    [[ -f /etc/init.d/$is_whynet_service_name ]] && is_whynet_service=1
 fi
 
 is_http_port=80
@@ -202,6 +212,18 @@ if [[ -x $is_argo_bin ]]; then
     else
         is_argo_status=$(_red_bg stopped)
         is_argo_stop=1
+    fi
+fi
+
+# WhyNet Hybrid Protocol status
+if [[ -x $is_whynet_bin ]]; then
+    is_whynet_installed=1
+    is_whynet_ver=$($is_whynet_bin version 2>/dev/null | awk '{print $2}' | head -n1)
+    if _is_svc_running "$is_whynet_service_name" "$is_whynet_bin"; then
+        is_whynet_status=$(_green running)
+    else
+        is_whynet_status=$(_red_bg stopped)
+        is_whynet_stop=1
     fi
 fi
 

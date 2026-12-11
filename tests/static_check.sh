@@ -100,6 +100,8 @@ for proto in AnyTLS VLESS-REALITY Hysteria2 TUIC AnyTLS-REALITY Naive Snell Shad
   grep -qE "^[[:space:]]+${proto}$" src/core.sh || fail "Missing core protocol in protocol_list: $proto"
 done
 grep -q '^reset_config_vars()' src/core.sh || fail "reset_config_vars() missing in src/core.sh"
-pass "Core protocol definitions intact"
+[[ -f src/whynet.sh ]] || fail "Missing src/whynet.sh module"
+[[ -f whynet/go.mod ]] || fail "Missing whynet/go.mod Go module"
+pass "Core protocol definitions and WhyNet module intact"
 
 echo "ALL STATIC CHECKS PASSED"

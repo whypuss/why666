@@ -33,6 +33,27 @@ jobs:
       - name: Run static quality & contract gate
         run: bash tests/static_check.sh
 
+  whynet-go-test:
+    name: WhyNet Protocol Go Tests (-race)
+    needs: static-and-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whynet/go.mod
+          cache-dependency-path: whynet/go.sum
+
+      - name: Run WhyNet unit, E2E (-race) and benchmark
+        working-directory: whynet
+        run: |
+          go test -race -v ./...
+          go run ./cmd/whynet bench --mb 4
+
   e2e-ubuntu-systemd:
     name: E2E Regression (Ubuntu systemd)
     needs: static-and-lint
@@ -42,8 +63,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whynet/go.mod
+          cache-dependency-path: whynet/go.sum
+
       - name: Run full Linux E2E regression suite
-        run: sudo bash tests/e2e_linux.sh
+        run: sudo -E env "PATH=$PATH" bash tests/e2e_linux.sh
 
   e2e-alpine-openrc:
     name: E2E Compatibility (Alpine OpenRC)
@@ -76,17 +103,19 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [static-and-lint, e2e-ubuntu-systemd, e2e-alpine-openrc, release-dry-run]
+    needs: [static-and-lint, whynet-go-test, e2e-ubuntu-systemd, e2e-alpine-openrc, release-dry-run]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Enforce all required CI jobs passed
         run: |
           echo "static-and-lint:    ${{ needs.static-and-lint.result }}"
+          echo "whynet-go-test:     ${{ needs.whynet-go-test.result }}"
           echo "e2e-ubuntu-systemd: ${{ needs.e2e-ubuntu-systemd.result }}"
           echo "e2e-alpine-openrc:  ${{ needs.e2e-alpine-openrc.result }}"
           echo "release-dry-run:    ${{ needs.release-dry-run.result }}"
           if [[ "${{ needs.static-and-lint.result }}" != "success" \
+             || "${{ needs.whynet-go-test.result }}" != "success" \
              || "${{ needs.e2e-ubuntu-systemd.result }}" != "success" \
              || "${{ needs.e2e-alpine-openrc.result }}" != "success" \
              || "${{ needs.release-dry-run.result }}" != "success" ]]; then

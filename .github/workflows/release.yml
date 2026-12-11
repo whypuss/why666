@@ -44,6 +44,25 @@ jobs:
           fi
           echo "release_tag=${VER}" >> "$GITHUB_OUTPUT"
 
+  gate-whynet-go:
+    name: Release Gate — WhyNet Go Tests
+    needs: gate-static
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whynet/go.mod
+          cache-dependency-path: whynet/go.sum
+
+      - name: Run WhyNet Go tests (-race)
+        working-directory: whynet
+        run: go test -race -v ./...
+
   gate-e2e-ubuntu:
     name: Release Gate — Ubuntu E2E
     needs: gate-static
@@ -53,8 +72,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whynet/go.mod
+          cache-dependency-path: whynet/go.sum
+
       - name: Run full Linux E2E regression suite
-        run: sudo bash tests/e2e_linux.sh
+        run: sudo -E env "PATH=$PATH" bash tests/e2e_linux.sh
 
   gate-e2e-alpine:
     name: Release Gate — Alpine E2E
@@ -75,16 +100,22 @@ jobs:
 
   publish:
     name: Package & Publish GitHub Release
-    needs: [gate-static, gate-e2e-ubuntu, gate-e2e-alpine]
+    needs: [gate-static, gate-whynet-go, gate-e2e-ubuntu, gate-e2e-alpine]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Build and verify code.tar.gz + SHA256SUMS.txt
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: whynet/go.mod
+          cache-dependency-path: whynet/go.sum
+
+      - name: Build and verify code.tar.gz + WhyNet binaries + SHA256SUMS.txt
         run: bash tests/release_verify.sh --tag "${{ needs.gate-static.outputs.release_tag }}" --out dist
 
       - name: Publish GitHub Release
@@ -94,5 +125,10 @@ jobs:
           name: why666 ${{ needs.gate-static.outputs.release_tag }}
           files: |
             dist/code.tar.gz
+            dist/whynet-linux-amd64
+            dist/whynet-linux-arm64
+            dist/whynet-darwin-amd64
+            dist/whynet-darwin-arm64
+            dist/whynet-windows-amd64.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true

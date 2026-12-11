@@ -58,6 +58,10 @@ get_latest_version() {
         name="Cloudflared"
         repo=$is_argo_repo
         ;;
+    whynet)
+        name="WhyNet"
+        repo=$is_whynet_repo
+        ;;
     esac
     url="https://api.github.com/repos/${repo}/releases/latest?v=$RANDOM"
     latest_api_resp=$(_fetch "$url" 2>/dev/null || true)
@@ -165,6 +169,28 @@ download() {
         download_file "$expected_sha"
         mv -f "$tmpfile" "$is_argo_bin"
         chmod +x "$is_argo_bin"
+        ;;
+    whynet)
+        name="WhyNet"
+        asset_file="whynet-linux-${is_arch}"
+        tmpfile=$tmpdir/whynet
+        if [[ $latest_ver ]]; then
+            link="https://github.com/${is_whynet_repo}/releases/download/${latest_ver}/${asset_file}"
+        else
+            link="https://github.com/${is_whynet_repo}/releases/latest/download/${asset_file}"
+        fi
+        expected_sha=$(_extract_asset_sha256 "$latest_api_resp" "$asset_file")
+        if [[ ! $expected_sha && $latest_ver ]]; then
+            local wn_sums
+            wn_sums=$(_fetch "https://github.com/${is_whynet_repo}/releases/download/${latest_ver}/SHA256SUMS.txt" 2>/dev/null || true)
+            expected_sha=$(awk -v f="$asset_file" '$2 == f || $2 == ("./" f) {print $1; exit}' <<<"$wn_sums")
+        fi
+        download_file "$expected_sha" || {
+            rm -rf "$tmpdir"
+            return 1
+        }
+        mv -f "$tmpfile" "$is_whynet_bin"
+        chmod +x "$is_whynet_bin"
         ;;
     esac
     rm -rf "$tmpdir"

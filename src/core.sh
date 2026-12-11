@@ -45,6 +45,7 @@ mainmenu=(
     "查看配置"
     "删除配置"
     "CF Argo 隧道"
+    "WhyNet 混合加速协议"
     "AI 部署与导出"
     "运行管理"
     "更新"
@@ -837,13 +838,15 @@ uninstall() {
     manage disable &>/dev/null
     manage stop argo &>/dev/null
     manage disable argo &>/dev/null
+    manage stop whynet &>/dev/null
+    manage disable whynet &>/dev/null
 
     rm -rf "$is_core_dir" "$is_log_dir" "$is_sh_bin" "$is_sh_short_bin" /usr/local/bin/w6
     if [[ $is_systemd ]]; then
-        rm -f "/lib/systemd/system/${is_app}.service" "/lib/systemd/system/${is_argo_service_name}.service"
+        rm -f "/lib/systemd/system/${is_app}.service" "/lib/systemd/system/${is_argo_service_name}.service" "/lib/systemd/system/${is_whynet_service_name}.service"
         systemctl daemon-reload &>/dev/null
     elif [[ $is_openrc ]]; then
-        rm -f "/etc/init.d/${is_app}" "/etc/init.d/${is_argo_service_name}"
+        rm -f "/etc/init.d/${is_app}" "/etc/init.d/${is_argo_service_name}" "/etc/init.d/${is_whynet_service_name}"
     fi
     sed -i "/alias $is_app=/d;/alias w6=/d;/alias yy=/d" /root/.bashrc 2>/dev/null
 
@@ -897,6 +900,11 @@ manage() {
         is_run_bin=$is_argo_bin
         is_do_name_msg="CF Argo"
         ;;
+    whynet)
+        is_do_name=$is_whynet_service_name
+        is_run_bin=$is_whynet_bin
+        is_do_name_msg="WhyNet"
+        ;;
     *)
         is_do_name=$is_app
         is_run_bin=$is_core_bin
@@ -936,6 +944,11 @@ add() {
         argo | cf | cf-argo)
             load argo.sh
             argo_main "${@:2}"
+            return
+            ;;
+        whynet | wn | why)
+            load whynet.sh
+            whynet_setup "${@:2}"
             return
             ;;
         ws | tcp | quic | http)
@@ -2061,7 +2074,7 @@ footer_msg() {
     [[ $is_core_stop && ! $is_new_json ]] && warn "$is_core_name 当前处于停止状态."
     [[ $is_caddy_stop && $host ]] && warn "Caddy 当前处于停止状态."
     msg "------------- END -------------"
-    msg "命令: $(_green "$is_app") (短命令: $(_green "yy")) | CF Argo: $(_cyan "$is_app argo") | AI 导出: $(_cyan "$is_app ai json")"
+    msg "命令: $(_green "$is_app") (短命令: $(_green "yy")) | WhyNet: $(_cyan "$is_app whynet") | CF Argo: $(_cyan "$is_app argo") | AI 导出: $(_cyan "$is_app ai json")"
     msg "仓库: $(msg_ul "https://github.com/${is_sh_repo}")\n"
 }
 
@@ -2129,8 +2142,15 @@ update() {
         is_run_ver=$is_argo_ver
         is_update_repo=$is_argo_repo
         ;;
+    5 | whynet | wn)
+        [[ ! $is_whynet_installed ]] && err "尚未安装 WhyNet, 请先运行 $is_app whynet add."
+        is_update_name=whynet
+        is_show_name="WhyNet"
+        is_run_ver=$is_whynet_ver
+        is_update_repo=$is_whynet_repo
+        ;;
     *)
-        err "无法识别 ($1), 请使用: $is_app update [core | sh | caddy | argo] [ver]"
+        err "无法识别 ($1), 请使用: $is_app update [core | sh | caddy | argo | whynet] [ver]"
         ;;
     esac
     if [[ $2 ]]; then
@@ -2183,6 +2203,7 @@ is_main_menu() {
     msg "$is_core_name ${is_core_ver:-unknown}: $is_core_status"
     [[ $is_caddy ]] && msg "Caddy ${is_caddy_ver}: $is_caddy_status"
     [[ $is_argo_installed ]] && msg "CF Argo ${is_argo_ver}: $is_argo_status"
+    [[ $is_whynet_installed ]] && msg "WhyNet ${is_whynet_ver}: $is_whynet_status"
     msg "仓库(GitHub): $(msg_ul "https://github.com/${is_sh_repo}")"
     is_main_start=1
     ask mainmenu
@@ -2196,33 +2217,39 @@ is_main_menu() {
         argo_menu
         ;;
     6)
+        load whynet.sh
+        whynet_menu
+        ;;
+    7)
         load ai.sh
         ai_menu
         ;;
-    7)
+    8)
         ask list is_do_manage "启动 停止 重启"
         manage "$REPLY" &
         msg "\n管理状态执行: $(_green "$is_do_manage")\n"
         ;;
-    8)
+    9)
         is_tmp_list=("更新 $is_core_name" "更新脚本")
         [[ $is_caddy ]] && is_tmp_list+=("更新 Caddy")
         [[ $is_argo_installed ]] && is_tmp_list+=("更新 Cloudflared (Argo)")
+        [[ $is_whynet_installed ]] && is_tmp_list+=("更新 WhyNet")
         ask list is_do_update null "\n请选择更新:\n"
         case $is_do_update in
         *脚本*) update sh ;;
         *Caddy*) update caddy ;;
         *Argo*) update argo ;;
+        *WhyNet*) update whynet ;;
         *) update core ;;
         esac
         ;;
-    9) uninstall ;;
-    10)
+    10) uninstall ;;
+    11)
         msg
         load help.sh
         show_help
         ;;
-    11)
+    12)
         ask list is_do_other "启用BBR 查看日志 测试运行 重装脚本 设置DNS 导入旧配置"
         case $REPLY in
         1)
@@ -2242,7 +2269,7 @@ is_main_menu() {
         6) load import.sh ;;
         esac
         ;;
-    12)
+    13)
         load help.sh
         about
         ;;
@@ -2259,6 +2286,10 @@ main() {
     argo | cf)
         load argo.sh
         argo_main "${@:2}"
+        ;;
+    whynet | wn)
+        load whynet.sh
+        whynet_main "${@:2}"
         ;;
     ai)
         load ai.sh
@@ -2356,6 +2387,9 @@ main() {
             if [[ -f $is_argo_conf ]]; then
                 msg "CF Argo 隧道: $(_green "已启用") ($(jq -r '.mode + " / " + .domain' "$is_argo_conf" 2>/dev/null))\n"
             fi
+            if [[ -f $is_whynet_conf ]]; then
+                msg "WhyNet 混合协议: $(_green "已启用") ($(jq -r '.mode + " / " + .listen' "$is_whynet_conf" 2>/dev/null))\n"
+            fi
         else
             info "$2"
         fi
@@ -2394,10 +2428,11 @@ main() {
         msg "\n$is_core_name ${is_core_ver}: $is_core_status"
         [[ $is_caddy ]] && msg "Caddy ${is_caddy_ver}: $is_caddy_status"
         [[ $is_argo_installed ]] && msg "CF Argo ${is_argo_ver}: $is_argo_status"
+        [[ $is_whynet_installed ]] && msg "WhyNet ${is_whynet_ver}: $is_whynet_status"
         msg
         ;;
     start | stop | r | restart)
-        [[ $2 && $2 != 'caddy' && $2 != 'argo' ]] && err "无法识别 ($2), 请使用: $is_app $1 [caddy | argo]"
+        [[ $2 && $2 != 'caddy' && $2 != 'argo' && $2 != 'whynet' ]] && err "无法识别 ($2), 请使用: $is_app $1 [caddy | argo | whynet]"
         manage "$1" "$2" &
         ;;
     t | test)
@@ -2417,6 +2452,7 @@ main() {
         local extra=""
         [[ $is_caddy_ver ]] && extra+=" / $(_blue "Caddy $is_caddy_ver")"
         [[ $is_argo_ver ]] && extra+=" / $(_magenta "Argo $is_argo_ver")"
+        [[ $is_whynet_ver ]] && extra+=" / $(_yellow "WhyNet $is_whynet_ver")"
         msg "\n$(_green "$is_core_name $is_core_ver") / $(_cyan "$is_app script $is_sh_ver")${extra}\n"
         ;;
     h | help | --help)

@@ -59,6 +59,7 @@ Comma-separated specs. Each spec is `protocol` or `protocol:arg1:arg2:...` (`aut
 
 | Alias | Protocol | Positional Args (`:` separated in `--protocols`, space separated in `why666 add`) | Notes |
 |---|---|---|---|
+| `whynet` / `wn` | WhyNet (自研 TLS+UDP 混合加速) | `[port] [mode:hybrid\|race\|udp\|tls] [sni] [token]` | 同端口 TLS 1.3 + QUIC/UDP 双通道混合加速，免域名 |
 | `anytls` | AnyTLS | `[port] [password] [domain]` | Default protocol; self-signed without domain, ACME with domain |
 | `reality` / `r` | VLESS-REALITY (Vision) | `[port] [uuid] [sni]` | Zero cert warning, no domain needed |
 | `hy2` / `hy` | Hysteria2 | `[port] [password]` | UDP/QUIC, self-signed TLS + `pinSHA256` |
@@ -79,6 +80,10 @@ Comma-separated specs. Each spec is `protocol` or `protocol:arg1:arg2:...` (`aut
 ```bash
 # Add additional protocols after install
 why666 ai deploy --protocols "snell:20006,hy2:20443" --json
+
+# Deploy or manage WhyNet (dual-plane TLS 1.3 + QUIC/UDP hybrid protocol)
+why666 add whynet [port|auto] [hybrid|race|udp|tls]
+why666 whynet info | url | client | mode hybrid | port auto | bench | del
 
 # Enable or reconfigure Cloudflare Argo tunnel
 why666 argo quick vmess auto http2
