@@ -27,9 +27,9 @@ const (
 	// [1B QUIC-like short header][8B salt][8B MAC tag][2B masked orig length].
 	StealthUDPHeaderSize = 19
 
-	// MaxStealthUDPPacketSize caps the outer UDP datagram size we construct so we stay
-	// comfortably below standard 1400-1500 byte mobile/PPPoE MTUs.
-	MaxStealthUDPPacketSize = 1320
+	// MaxStealthUDPPacketSize caps outer UDP payload at 1350B (staying strictly <= 1400B
+	// with IPv4/IPv6+UDP headers to prevent fragmentation on 4G/5G/PPPoE links).
+	MaxStealthUDPPacketSize = 1350
 )
 
 // ReplayCache is a bounded, lock-safe TTL replay detector used to reject GFW active

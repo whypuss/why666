@@ -66,6 +66,7 @@ type Session struct {
 	stripeCounter atomic.Uint64
 	tlsRR         atomic.Uint64
 	pacer         *Pacer
+	brutalActive  bool
 
 	padMu      sync.RWMutex
 	padProfile proto.WhyTLSPadProfile
@@ -104,7 +105,8 @@ func NewSession(
 		Mode:       mode,
 		ctx:        ctx,
 		cancel:     cancel,
-		pacer:      NewPacer(upMbps),
+		pacer:        NewPacer(upMbps),
+		brutalActive: upMbps > 0,
 		padProfile: proto.DefaultWhyTLSPadProfile(),
 		streams:    make(map[uint32]*Stream),
 		onOpenTCP:  onOpenTCP,
@@ -449,11 +451,11 @@ func (s *Session) OpenTCPConn(ctx context.Context, targetAddr string) (ProxyConn
 	uScore := ul.Score()
 	useNativeUDP := true
 	if uScore > tScore*1.8 {
-		// Slow-UDP melt-breaker (e.g. peak-hour ISP UDP QoS): route cleanly to WhyTLS!
+		// RTT-inflation melt-breaker (e.g. peak-hour ISP UDP QoS): route cleanly to WhyTLS!
 		useNativeUDP = false
-	} else if s.ActiveStreamCount() >= 2 {
-		// Multi-stream concurrency (Speedtest / parallel downloads):
-		// Aggregate ~70% WhyUDP Native Streams + ~30% WhyTLS Parallel BBR TCP Pool!
+	} else if !s.brutalActive && s.ActiveStreamCount() >= 2 {
+		// Multi-stream concurrency (disabled when Brutal is active so Brutal UDP
+		// does not starve concurrent WhyTLS TCP flows on the same physical bottleneck):
 		if s.hybridRR.Add(1)%10 >= 7 {
 			useNativeUDP = false
 		}

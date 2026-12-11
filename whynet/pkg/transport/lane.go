@@ -311,7 +311,7 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1200)
+	const initMSS = congestion.ByteCount(1280)
 	if mbps > 0 {
 		bps := uint64(mbps) * 125_000 // Mbps -> bytes/sec
 		if bps < 65536 {
@@ -333,7 +333,8 @@ func DefaultQUICConfig() *quic.Config {
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1200,
+		InitialPacketSize:              1280,
+		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             4096,
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,  // 8 MiB
 		MaxStreamReceiveWindow:         32 * 1024 * 1024, // 32 MiB
