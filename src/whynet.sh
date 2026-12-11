@@ -195,7 +195,7 @@ whynet_build_info() {
         whynet_cur_share_udp_port=$whynet_cur_share_port
     fi
     whynet_cur_mode=$(jq -r '.mode // "hybrid"' "$is_whynet_conf")
-    whynet_cur_sni=$(jq -r '.sni // "www.cloudflare.com"' "$is_whynet_conf")
+    whynet_cur_sni=$(jq -r '.sni // empty' "$is_whynet_conf")
     whynet_cur_token=$(jq -r '.token // empty' "$is_whynet_conf")
     whynet_cur_up=$(jq -r '.up_mbps // 0' "$is_whynet_conf")
     whynet_cur_down=$(jq -r '.down_mbps // 0' "$is_whynet_conf")
@@ -210,9 +210,12 @@ whynet_build_info() {
 
     local enc_tok enc_sni
     enc_tok=$(jq -rn --arg v "$whynet_cur_token" '$v|@uri')
-    enc_sni=$(jq -rn --arg v "$whynet_cur_sni" '$v|@uri')
 
-    local q="mode=${whynet_cur_mode}&sni=${enc_sni}&insecure=1"
+    local q="mode=${whynet_cur_mode}&insecure=1"
+    if [[ $whynet_cur_sni ]]; then
+        enc_sni=$(jq -rn --arg v "$whynet_cur_sni" '$v|@uri')
+        q+="&sni=${enc_sni}"
+    fi
     [[ $whynet_cur_share_udp_port && $whynet_cur_share_udp_port != "$whynet_cur_share_port" ]] && q+="&udpPort=${whynet_cur_share_udp_port}"
     [[ $whynet_cur_pin ]] && q+="&pinSHA256=${whynet_cur_pin}"
     [[ $whynet_cur_up && $whynet_cur_up != "0" ]] && q+="&up=${whynet_cur_up}"
@@ -275,15 +278,17 @@ whynet_setup() {
         whynet_assert_port_free "$want_port"
     fi
 
-    [[ ! $want_sni || $want_sni == "auto" ]] && want_sni=$is_random_servername
+    # WhyTLS defaults to Zero-SNI (no third-party domain needed, like AnyTLS & Hy2).
+    [[ $want_sni == "auto" || $want_sni == "none" ]] && want_sni=""
     [[ ! $want_up =~ ^[0-9]+$ ]] && want_up=0
     [[ ! $want_down =~ ^[0-9]+$ ]] && want_down=0
 
     mkdir -m 700 -p "$is_whynet_dir"
     chmod 700 "$is_whynet_dir"
 
+    local cert_cn="${want_sni:-localhost}"
     local kg_json
-    kg_json=$("$is_whynet_bin" keygen --sni "$want_sni" --cert "$is_whynet_cert" --key "$is_whynet_key" --json) \
+    kg_json=$("$is_whynet_bin" keygen --sni "$cert_cn" --cert "$is_whynet_cert" --key "$is_whynet_key" --json) \
         || err "生成 WhyNet 证书与密钥失败."
     chmod 600 "$is_whynet_cert" "$is_whynet_key"
 
@@ -347,15 +352,15 @@ whynet_info() {
         st=$(_red_bg "stopped")
     fi
 
-    msg "\n-------------- WhyNet (TLS 1.3 + QUIC/UDP 混合加速) -------------"
+    msg "\n-------------- WhyNet (WhyTLS 零SNI多连接池 + Stealth-UDP) -------------"
     msg "状态 (status)\t\t= $st"
     [[ $whynet_selfcheck_msg ]] && msg "本机握手自检\t\t= $(_green "$whynet_selfcheck_msg")"
-    msg "协议 (protocol)\t\t= \e[45mwhynet (TLS 1.3 TCP + QUIC UDP 同端口双通道)\e[0m"
+    msg "协议 (protocol)\t\t= \e[45mwhynet (WhyTLS TCP + Stealth-UDP 双通道)\e[0m"
     msg "地址 (address)\t\t= \e[45m${whynet_cur_addr}\e[0m"
     if [[ $whynet_cur_ext_port -gt 0 && $whynet_cur_ext_port != "$whynet_cur_port" ]]; then
         msg "TCP 本机/NAT 端口\t= \e[45m${whynet_cur_port} (NAT 外部 ${whynet_cur_ext_port})\e[0m"
     else
-        msg "TCP 端口 (TLS 1.3)\t= \e[45m${whynet_cur_port}\e[0m"
+        msg "TCP 端口 (WhyTLS)\t= \e[45m${whynet_cur_port}\e[0m"
     fi
     if [[ $whynet_cur_share_udp_port != "$whynet_cur_share_port" || $whynet_cur_udp_port != "$whynet_cur_port" ]]; then
         if [[ $whynet_cur_ext_udp_port -gt 0 && $whynet_cur_ext_udp_port != "$whynet_cur_udp_port" ]]; then
@@ -364,11 +369,15 @@ whynet_info() {
             msg "UDP 独立端口 (QUIC)\t= \e[45m${whynet_cur_udp_port}\e[0m"
         fi
     else
-        msg "UDP 端口 (QUIC)\t\t= \e[45m${whynet_cur_share_udp_port} (同端口)\e[0m"
+        msg "UDP 端口 (Stealth-UDP)\t= \e[45m${whynet_cur_share_udp_port} (同端口)\e[0m"
     fi
     msg "加速模式 (mode)\t\t= \e[45m${whynet_cur_mode}\e[0m"
     msg "认证密钥 (token)\t= \e[45m${whynet_cur_token}\e[0m"
-    msg "伪装 SNI (sni)\t\t= \e[45m${whynet_cur_sni}\e[0m"
+    if [[ $whynet_cur_sni ]]; then
+        msg "可选 SNI (sni)\t\t= \e[45m${whynet_cur_sni}\e[0m"
+    else
+        msg "SNI 模式 (sni)\t\t= \e[45m零 SNI (WhyTLS 免域名模式)\e[0m"
+    fi
     [[ $whynet_cur_pin ]] && msg "证书指纹 (pinSHA256)\t= \e[45m${whynet_cur_pin}\e[0m"
     msg "------------- WhyNet 分享链接 (URI) -------------"
     msg "\e[4;45m${whynet_url}\e[0m"

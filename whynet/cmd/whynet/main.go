@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	Version   = "v2.0.0"
+	Version   = "v2.1.0"
 	GitCommit = "dev"
 )
 
@@ -250,17 +250,17 @@ func runCheck(args []string) {
 	if err := cli.Connect(ctx); err != nil {
 		log.Fatalf("self-check handshake failed on tcp=127.0.0.1:%s udp=127.0.0.1:%s: %v", port, udpPort, err)
 	}
-	// Give the second lane up to 400ms to finish attaching asynchronously.
-	deadline := time.Now().Add(400 * time.Millisecond)
+	// Give the second lane and pipelined WhyTLS HelloAck up to 1s to confirm round-trip.
+	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
 		tlsSt, udpSt := cli.Session().LaneSnapshot()
-		if tlsSt.Healthy && udpSt.Healthy {
+		if tlsSt.Healthy && tlsSt.FramesRx > 0 && udpSt.Healthy {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	tlsSt, udpSt := cli.Session().LaneSnapshot()
-	fmt.Printf("OK tcp=%v(%s) udp=%v(%s) mode=%s\n", tlsSt.Healthy, port, udpSt.Healthy, udpPort, cfg.Mode)
+	fmt.Printf("OK whytls=%v(%s) udp=%v(%s) mode=%s\n", tlsSt.Healthy && tlsSt.FramesRx > 0, port, udpSt.Healthy, udpPort, cfg.Mode)
 }
 
 func runBench(args []string) {

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +41,7 @@ type Client struct {
 
 	redialTLSCh chan struct{}
 	redialUDPCh chan struct{}
+	scalingTLS  atomic.Bool
 }
 
 type clientUDPAssoc struct {
@@ -58,10 +58,6 @@ func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = proto.ModeHybrid
-	}
-	if cfg.SNI == "" {
-		h, _, _ := net.SplitHostPort(cfg.Server)
-		cfg.SNI = h
 	}
 	sessID, err := proto.NewSessionID()
 	if err != nil {
@@ -89,6 +85,7 @@ func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
 		c.handleServerUDP,
 		c.onLaneEnded,
 	)
+	c.session.SetPadProfile(proto.NewWhyTLSPadProfile(cfg.Token, sessID))
 	return c, nil
 }
 
@@ -102,9 +99,12 @@ func (c *Client) onLaneEnded(kind transport.LaneKind) {
 		return
 	}
 	if kind == transport.LaneTLS {
-		select {
-		case c.redialTLSCh <- struct{}{}:
-		default:
+		// Only trigger redial if our primary WhyTLS pool dropped to 0 healthy lanes.
+		if c.session.TLSLaneCount() == 0 {
+			select {
+			case c.redialTLSCh <- struct{}{}:
+			default:
+			}
 		}
 	} else {
 		select {
@@ -112,6 +112,30 @@ func (c *Client) onLaneEnded(kind transport.LaneKind) {
 		default:
 		}
 	}
+}
+
+// MaybeScaleWhyTLSPool asynchronously grows the parallel WhyTLS connection pool (up to 4 lanes)
+// under multi-stream concurrency, eliminating single-TCP Head-of-Line blocking like AnyTLS.
+func (c *Client) MaybeScaleWhyTLSPool() {
+	tlsCount := c.session.TLSLaneCount()
+	if tlsCount == 0 || tlsCount >= transport.MaxTLSPoolSize {
+		return
+	}
+	active := c.session.ActiveStreamCount()
+	_, udpSt := c.session.LaneSnapshot()
+	needScale := (c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy) && active >= tlsCount*2
+	if !needScale && active >= tlsCount*4 {
+		needScale = true
+	}
+	if !needScale || !c.scalingTLS.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.scalingTLS.Store(false)
+		dialCtx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+		defer cancel()
+		_ = c.dialAndAttachTLS(dialCtx)
+	}()
 }
 
 // Connect establishes the initial TLS and/or UDP lanes concurrently (Happy Eyeballs)
@@ -260,7 +284,8 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn, err := proto.DialStealthTLS(ctx, rawConn, c.cfg.SNI, c.cfg.Token, c.cfg.Insecure, c.cfg.PinSHA256)
+	// WhyTLS: Zero-SNI Chrome uTLS + hidden 32-byte anti-replay SessionID HMAC!
+	conn, err := proto.DialWhyTLS(ctx, rawConn, c.cfg.SNI, c.cfg.Token, c.cfg.Insecure, c.cfg.PinSHA256)
 	if err != nil {
 		_ = rawConn.Close()
 		return err
@@ -276,35 +301,22 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 		UpMbps:     c.cfg.UpMbps,
 		DownMbps:   c.cfg.DownMbps,
 	}
-	req := fmt.Sprintf(
-		"POST /api/v2/sync HTTP/1.1\r\n"+
-			"Host: %s\r\n"+
-			"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"+
-			"Content-Type: application/octet-stream\r\n"+
-			"X-Session-Token: %s\r\n"+
-			"X-Request-Padding: %s\r\n\r\n",
-		c.cfg.SNI,
-		hex.EncodeToString(proto.EncodeHello(hello)),
-		proto.RandHex(16+proto.RandIntn(48)),
-	)
-
-	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-	if _, err := io.WriteString(conn, req); err != nil {
+	// Zero-Extra-RTT Pipelined Binary Hello: write padded TypeHello and attach immediately
+	// without burning a full HTTP/HelloAck round-trip!
+	helloPad := 32 + proto.RandIntn(97)
+	_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	if err := proto.WriteFrame(conn, &proto.Frame{
+		Version: proto.Version2,
+		Type:    proto.TypeHello,
+		Flags:   proto.FlagPadded,
+		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
+	}); err != nil {
 		_ = conn.Close()
 		return err
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
 	br := bufio.NewReaderSize(conn, 64*1024)
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	_ = conn.SetDeadline(time.Time{})
-	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
-		return fmt.Errorf("tls stealth handshake rejected: HTTP %d", resp.StatusCode)
-	}
-
 	lane := transport.NewLane(transport.LaneTLS, &bufferedTLSConn{Conn: conn, br: br}, nil)
 	c.session.AttachLane(lane)
 	return nil
@@ -479,6 +491,7 @@ func (c *Client) handleSocks5(conn net.Conn) {
 
 	switch cmd {
 	case 0x01: // CONNECT (TCP)
+		c.MaybeScaleWhyTLSPool()
 		dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 		st, err := c.session.OpenTCP(dialCtx, targetAddr)
 		cancel()
@@ -660,6 +673,7 @@ func (c *Client) handleHTTP(conn net.Conn) {
 		}
 	}
 
+	c.MaybeScaleWhyTLSPool()
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 	st, err := c.session.OpenTCP(dialCtx, target)
 	cancel()

@@ -271,12 +271,19 @@ func ReadTLSClientHelloRecord(r io.Reader) (raw []byte, sid [32]byte, hasSID boo
 	return raw, sid, hasSID, nil
 }
 
-// DialStealthTLS performs a Chrome uTLS TLS 1.3 handshake over rawConn with the
-// hidden 32-byte Stealth SessionID and ZERO custom ALPN strings ("h2", "http/1.1" only).
-func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+// DialWhyTLS performs a WhyTLS Chrome uTLS TLS 1.3 handshake over rawConn:
+//   - Zero-SNI by default (omits SNI extension cleanly when sni is empty/IP/localhost,
+//     eliminating third-party SNI blacklist & ASN-mismatch risks like AnyTLS).
+//   - Embeds the hidden 32-byte anti-replay SessionID HMAC to unlock the Ghost Gate.
+//   - ZERO custom ALPN strings ("h2", "http/1.1" only).
+func DialWhyTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+	cleanSNI := strings.TrimSpace(sni)
+	if cleanSNI == "" || strings.EqualFold(cleanSNI, "localhost") || net.ParseIP(cleanSNI) != nil {
+		cleanSNI = ""
+	}
 	cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pinSHA256), ":", ""))
 	uCfg := &utls.Config{
-		ServerName: sni,
+		ServerName: cleanSNI,
 		MinVersion: utls.VersionTLS13,
 	}
 	if cleanPin != "" {
@@ -292,26 +299,72 @@ func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, in
 			}
 			return nil
 		}
-	} else if insecure {
+	} else if insecure || cleanSNI == "" {
 		uCfg.InsecureSkipVerify = true
 	}
 
 	uconn := utls.UClient(rawConn, uCfg, utls.HelloChrome_Auto)
 	if err := uconn.BuildHandshakeState(); err != nil {
-		return nil, fmt.Errorf("utls build state: %w", err)
+		return nil, fmt.Errorf("whytls build state: %w", err)
 	}
 	sid, err := MakeStealthSessionID(token, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("stealth sid: %w", err)
+		return nil, fmt.Errorf("whytls sid: %w", err)
 	}
 	uconn.HandshakeState.Hello.SessionId = sid[:]
 	if err := uconn.MarshalClientHello(); err != nil {
-		return nil, fmt.Errorf("utls marshal hello: %w", err)
+		return nil, fmt.Errorf("whytls marshal hello: %w", err)
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
 	return uconn, nil
+}
+
+// DialStealthTLS is an alias for DialWhyTLS.
+func DialStealthTLS(ctx context.Context, rawConn net.Conn, sni, token string, insecure bool, pinSHA256 string) (net.Conn, error) {
+	return DialWhyTLS(ctx, rawConn, sni, token, insecure, pinSHA256)
+}
+
+// WhyTLSPadProfile holds a unique per-session dynamic Anti-TLS-in-TLS padding curve
+// (unlike AnyTLS's public static padding_scheme, every session uses a distinct shape).
+type WhyTLSPadProfile struct {
+	StopFrames uint32 // Number of initial stream frames shaped (6..10); frames >= StopFrames have ZERO padding
+	MinPad     int    // Minimum random padding bytes (48..127)
+	MaxPad     int    // Maximum random padding bytes (208..496)
+	SplitFirst bool   // Whether to split handshake-sized first writes into 2 uneven frames
+	ChaffProb  int    // Percentage chance (0..100) to emit a decoy TypePad frame on stream open
+}
+
+// DefaultWhyTLSPadProfile returns a safe fallback dynamic padding profile.
+func DefaultWhyTLSPadProfile() WhyTLSPadProfile {
+	return WhyTLSPadProfile{
+		StopFrames: 8,
+		MinPad:     64,
+		MaxPad:     320,
+		SplitFirst: true,
+		ChaffProb:  25,
+	}
+}
+
+// NewWhyTLSPadProfile deterministically derives a per-session padding profile from token + sessionID.
+func NewWhyTLSPadProfile(token string, sessionID [SessionIDSize]byte) WhyTLSPadProfile {
+	h := sha256.New()
+	h.Write([]byte("whytls-pad-curve:"))
+	h.Write([]byte(token))
+	h.Write([]byte(":"))
+	h.Write(sessionID[:])
+	seed := h.Sum(nil)
+
+	minPad := 48 + int(seed[1]%80)
+	maxPad := minPad + 160 + int(seed[2]%240)
+	return WhyTLSPadProfile{
+		StopFrames: uint32(6 + int(seed[0]%5)), // 6..10 frames
+		MinPad:     minPad,
+		MaxPad:     maxPad,
+		SplitFirst: (seed[3] & 1) == 1,
+		ChaffProb:  15 + int(seed[4]%26), // 15%..40%
+	}
 }
 
 // --- UDP Stealth PacketConn (QUIC 1-RTT Masking + Zero-Response Silent Drop) ---

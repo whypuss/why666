@@ -182,14 +182,10 @@ func ParseShareURI(raw string) (*ClientConfig, error) {
 	cfg := &ClientConfig{
 		Server:    u.Host,
 		Token:     u.User.Username(),
-		SNI:       q.Get("sni"),
+		SNI:       strings.TrimSpace(q.Get("sni")),
 		Mode:      m,
 		Insecure:  q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("allowInsecure") == "1",
 		PinSHA256: strings.ToLower(strings.ReplaceAll(q.Get("pinSHA256"), ":", "")),
-	}
-	if cfg.SNI == "" {
-		host, _, _ := net.SplitHostPort(u.Host)
-		cfg.SNI = host
 	}
 	if v := q.Get("up"); v != "" {
 		if n, err := strconv.ParseUint(v, 10, 32); err == nil {

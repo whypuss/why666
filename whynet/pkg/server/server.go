@@ -4,13 +4,11 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,12 +19,14 @@ import (
 	"github.com/whypuss/why666/whynet/pkg/transport"
 )
 
-// Server runs WhyNet v2 Stealth-Turbo dual-plane listeners:
-//   - TCP plane: REALITY-grade Stealth Gate (ClientHello SessionID HMAC + anti-replay).
-//     Unauthorized/probed TCP connections are transparently spliced to the real SNI:443
-//     website without ever terminating TLS or exposing our self-signed cert.
-//   - UDP plane: Authenticated QUIC-1RTT StealthPacketConn wrapper. Unauthorized or
-//     replayed UDP/QUIC probes are silently dropped before ever reaching quic-go.
+// Server runs WhyNet v2.1 (WhyTLS Ghost-TCP + Stealth-UDP) dual-plane listeners:
+//   - WhyTLS (TCP): Zero-SNI Ghost Gate (32B ClientHello SessionID HMAC + anti-replay).
+//     Unauthorized or replayed TCP probes NEVER receive a ServerHello or self-signed
+//     certificate — they hit the Ghost Blackhole with zero third-party SNI dependency.
+//     Authenticated clients use pipelined zero-extra-RTT binary handshakes, dynamic
+//     per-session padding curves, and 1..4 parallel TLS connection pooling.
+//   - Stealth-UDP (QUIC): Authenticated QUIC-1RTT StealthPacketConn wrapper. Unauthorized
+//     or replayed UDP/QUIC probes are 100% silently dropped before reaching quic-go.
 type Server struct {
 	cfg     *proto.ServerConfig
 	tlsCert tls.Certificate
@@ -43,6 +43,7 @@ type Server struct {
 
 	clock     *proto.ClockCalibrator
 	tcpReplay *proto.ReplayCache
+	ghostSem  chan struct{}
 
 	sessMu   sync.Mutex
 	sessions map[[proto.SessionIDSize]byte]*serverSession
@@ -66,7 +67,7 @@ func (ss *serverSession) closeAllUDP() {
 	}
 }
 
-// New creates a WhyNet v2 Stealth-Turbo dual-plane server from cfg.
+// New creates a WhyNet v2.1 (WhyTLS + Stealth-UDP) dual-plane server from cfg.
 func New(cfg *proto.ServerConfig, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.Default()
@@ -81,7 +82,11 @@ func New(cfg *proto.ServerConfig, logger *log.Logger) (*Server, error) {
 		}
 		pin, _ = proto.CertPinSHA256File(cfg.Cert)
 	} else {
-		certPEM, keyPEM, p, genErr := proto.GenerateSelfSignedCert(cfg.SNI, 3650)
+		certHost := strings.TrimSpace(cfg.SNI)
+		if certHost == "" {
+			certHost = "localhost"
+		}
+		certPEM, keyPEM, p, genErr := proto.GenerateSelfSignedCert(certHost, 3650)
 		if genErr != nil {
 			return nil, fmt.Errorf("generate ephemeral cert: %w", genErr)
 		}
@@ -102,6 +107,7 @@ func New(cfg *proto.ServerConfig, logger *log.Logger) (*Server, error) {
 		cancel:    cancel,
 		clock:     proto.NewClockCalibrator(),
 		tcpReplay: proto.NewReplayCache(10*time.Minute, 65536),
+		ghostSem:  make(chan struct{}, 128),
 		sessions:  make(map[[proto.SessionIDSize]byte]*serverSession),
 	}, nil
 }
@@ -122,7 +128,7 @@ func (s *Server) Addr() string {
 	return s.cfg.Listen
 }
 
-// TCPAddr returns the bound TCP/TLS listening address, or empty if disabled/unavailable.
+// TCPAddr returns the bound WhyTLS (TCP) listening address, or empty if disabled/unavailable.
 func (s *Server) TCPAddr() string {
 	if s.tcpLn != nil {
 		return s.tcpLn.Addr().String()
@@ -130,7 +136,7 @@ func (s *Server) TCPAddr() string {
 	return ""
 }
 
-// UDPAddr returns the bound UDP/QUIC listening address, or empty if disabled/unavailable.
+// UDPAddr returns the bound Stealth-UDP (QUIC) listening address, or empty if disabled/unavailable.
 func (s *Server) UDPAddr() string {
 	if s.quicLn != nil {
 		return s.quicLn.Addr().String()
@@ -138,7 +144,7 @@ func (s *Server) UDPAddr() string {
 	return ""
 }
 
-// Start binds TCP (raw Stealth Gate -> TLS 1.3) and UDP (StealthPacketConn -> QUIC)
+// Start binds WhyTLS (Ghost Gate -> TLS 1.3) and Stealth-UDP (StealthPacketConn -> QUIC)
 // sockets and begins serving. Degrades gracefully if either transport fails to bind.
 func (s *Server) Start() error {
 	listenAddr := s.cfg.Listen
@@ -155,7 +161,6 @@ func (s *Server) Start() error {
 	}()
 
 	if s.cfg.TLSEnabled() {
-		// ZERO custom ALPN strings ("http/1.1" only, matching Chrome uTLS ClientHello).
 		s.tcpTLS = &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{s.tlsCert},
@@ -167,10 +172,9 @@ func (s *Server) Start() error {
 			if !s.cfg.UDPEnabled() {
 				return tcpErr
 			}
-			s.logger.Printf("[whynet-server] WARN: TCP listener on %s unavailable (%v); trying UDP/QUIC", listenAddr, err)
+			s.logger.Printf("[whynet-server] WARN: WhyTLS listener on %s unavailable (%v); trying Stealth-UDP", listenAddr, err)
 		} else {
 			s.tcpLn = ln
-			// Preserve original wildcard unless ephemeral port 0 was requested and no separate udp_listen was configured.
 			if s.cfg.UDPListen == "" {
 				if host, port, splitErr := net.SplitHostPort(listenAddr); splitErr == nil && (port == "0" || port == "") {
 					_, boundPort, _ := net.SplitHostPort(ln.Addr().String())
@@ -181,7 +185,6 @@ func (s *Server) Start() error {
 	}
 
 	if s.cfg.UDPEnabled() {
-		// ZERO custom ALPN strings ("h3" only).
 		qTLS := &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{s.tlsCert},
@@ -189,7 +192,6 @@ func (s *Server) Start() error {
 		}
 		rawPC, err := net.ListenPacket("udp", quicAddr)
 		if err != nil {
-			// Fallback to explicit IPv4 wildcard on IPv4-only / restricted LXC kernels.
 			if host, port, splitErr := net.SplitHostPort(quicAddr); splitErr == nil && (host == "" || host == "::") {
 				rawPC, err = net.ListenPacket("udp4", "0.0.0.0:"+port)
 			}
@@ -212,9 +214,9 @@ func (s *Server) Start() error {
 		if err != nil {
 			udpErr = fmt.Errorf("listen quic %s: %w", quicAddr, err)
 			if s.tcpLn == nil {
-				return fmt.Errorf("both TCP and UDP listeners failed (tcp=%v, udp=%v)", tcpErr, udpErr)
+				return fmt.Errorf("both WhyTLS and Stealth-UDP listeners failed (tcp=%v, udp=%v)", tcpErr, udpErr)
 			}
-			s.logger.Printf("[whynet-server] WARN: QUIC/UDP listener on %s unavailable (%v); running in TLS 1.3 TCP mode", quicAddr, err)
+			s.logger.Printf("[whynet-server] WARN: Stealth-UDP listener on %s unavailable (%v); running in WhyTLS mode", quicAddr, err)
 		}
 	}
 
@@ -230,8 +232,8 @@ func (s *Server) Start() error {
 	}
 	go s.reapSessionsLoop()
 
-	s.logger.Printf("[whynet-server] WhyNet v2 Stealth-Turbo listening TCP=%q (enabled=%v) UDP/QUIC=%q (enabled=%v) default_mode=%s fallback=%q",
-		s.TCPAddr(), s.tcpLn != nil, s.UDPAddr(), s.quicLn != nil, s.cfg.Mode, s.fallbackTarget())
+	s.logger.Printf("[whynet-server] WhyNet v2.1 (WhyTLS Ghost-TCP + Stealth-UDP) listening TCP=%q (enabled=%v) UDP=%q (enabled=%v) default_mode=%s",
+		s.TCPAddr(), s.tcpLn != nil, s.UDPAddr(), s.quicLn != nil, s.cfg.Mode)
 	return nil
 }
 
@@ -257,30 +259,27 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) fallbackTarget() string {
-	if m := strings.TrimSpace(s.cfg.Masquerade); m != "" {
-		if strings.Contains(m, "://") {
-			if u, err := url.Parse(m); err == nil && u.Host != "" {
-				if _, _, err := net.SplitHostPort(u.Host); err == nil {
-					return u.Host
-				}
-				if u.Scheme == "http" {
-					return net.JoinHostPort(u.Host, "80")
-				}
-				return net.JoinHostPort(u.Host, "443")
-			}
-		} else {
-			if _, _, err := net.SplitHostPort(m); err == nil {
-				return m
-			}
-			return net.JoinHostPort(m, "443")
-		}
-	}
-	sni := strings.TrimSpace(s.cfg.SNI)
-	if sni == "" || strings.EqualFold(sni, "localhost") || net.ParseIP(sni) != nil {
+func (s *Server) optionalMasqueradeTarget() string {
+	m := strings.TrimSpace(s.cfg.Masquerade)
+	if m == "" {
 		return ""
 	}
-	return net.JoinHostPort(sni, "443")
+	if strings.Contains(m, "://") {
+		if u, err := url.Parse(m); err == nil && u.Host != "" {
+			if _, _, err := net.SplitHostPort(u.Host); err == nil {
+				return u.Host
+			}
+			if u.Scheme == "http" {
+				return net.JoinHostPort(u.Host, "80")
+			}
+			return net.JoinHostPort(u.Host, "443")
+		}
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(m); err == nil {
+		return m
+	}
+	return net.JoinHostPort(m, "443")
 }
 
 func (s *Server) getOrCreateSession(id [proto.SessionIDSize]byte, mode proto.Mode, downMbps uint32) *serverSession {
@@ -321,6 +320,7 @@ func (s *Server) getOrCreateSession(id [proto.SessionIDSize]byte, mode proto.Mod
 			s.sessMu.Unlock()
 		},
 	)
+	ss.sess.SetPadProfile(proto.NewWhyTLSPadProfile(s.cfg.Token, id))
 	s.sessions[id] = ss
 	return ss
 }
@@ -362,7 +362,6 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 	return p.Conn.Read(b)
 }
 
-// bufferedConn preserves any bytes already buffered by bufio.Reader after HTTP handshake.
 type bufferedConn struct {
 	net.Conn
 	br *bufio.Reader
@@ -394,16 +393,19 @@ func (s *Server) handleRawTCPConn(rawConn net.Conn) {
 		return
 	}
 
-	// REALITY-Grade TCP Stealth Gate:
+	// WhyTLS Ghost Gate:
 	// Only clients presenting a fresh, HMAC-verified 32-byte ClientHello SessionID
-	// ever reach our TLS 1.3 server. Everyone else (GFW probers, scanners, browsers,
-	// replay attacks) is transparently spliced to the REAL SNI:443 website!
+	// ever reach our TLS 1.3 server. Unauthorized/replayed probes NEVER receive a
+	// ServerHello or self-signed cert — zero third-party SNI / REALITY dependency!
 	if !hasSID || !proto.VerifyStealthSessionID(s.cfg.Token, sid, s.clock.Now(), s.clock.IsCalibrated(), s.tcpReplay) {
-		s.spliceToFallback(rawConn, clientHelloRaw)
+		if target := s.optionalMasqueradeTarget(); target != "" {
+			s.spliceToMasquerade(rawConn, clientHelloRaw, target)
+			return
+		}
+		s.ghostBlackhole(rawConn)
 		return
 	}
 
-	// Authenticated WhyNet v2 client -> terminate TLS 1.3 using standard ALPN "http/1.1".
 	tlsConn := tls.Server(&prefixConn{Conn: rawConn, prefix: clientHelloRaw}, s.tcpTLS)
 	hsCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	err = tlsConn.HandshakeContext(hsCtx)
@@ -413,17 +415,41 @@ func (s *Server) handleRawTCPConn(rawConn net.Conn) {
 		return
 	}
 
-	s.handleAuthenticatedTLS(tlsConn)
+	s.handleWhyTLS(tlsConn)
 }
 
-// spliceToFallback transparently forwards raw TCP bytes (including the initial ClientHello)
-// to the real SNI:443 website so active probers observe a 100% genuine TLS cert & website.
-func (s *Server) spliceToFallback(clientConn net.Conn, initialBytes []byte) {
-	defer clientConn.Close()
-	target := s.fallbackTarget()
-	if target == "" {
+// ghostBlackhole silently holds and drains an unauthorized probe for a randomized
+// duration without writing a single byte (no ServerHello, no cert, no error oracle),
+// bounded by ghostSem so flood scanners cannot exhaust file descriptors.
+func (s *Server) ghostBlackhole(conn net.Conn) {
+	defer conn.Close()
+	select {
+	case s.ghostSem <- struct{}{}:
+		defer func() { <-s.ghostSem }()
+	default:
+		// Under flood, drop immediately with zero bytes written.
 		return
 	}
+
+	hold := time.Duration(1500+proto.RandIntn(4000)) * time.Millisecond
+	deadline := time.Now().Add(hold)
+	_ = conn.SetReadDeadline(deadline)
+	var sink [1024]byte
+	var drained int
+	for drained < 4096 {
+		if s.ctx.Err() != nil {
+			return
+		}
+		n, err := conn.Read(sink[:])
+		drained += n
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) spliceToMasquerade(clientConn net.Conn, initialBytes []byte, target string) {
+	defer clientConn.Close()
 	upstream, err := net.DialTimeout("tcp", target, 5*time.Second)
 	if err != nil {
 		return
@@ -457,44 +483,39 @@ func (s *Server) spliceToFallback(clientConn net.Conn, initialBytes []byte) {
 	wg.Wait()
 }
 
-func (s *Server) handleAuthenticatedTLS(conn net.Conn) {
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+// handleWhyTLS handles an authenticated WhyTLS TLS 1.3 connection using a zero-extra-RTT
+// pipelined binary TypeHello frame (no HTTP POST/200 OK round-trip!) and attaches it to
+// the session's dynamic 1..4 parallel WhyTLS connection pool.
+func (s *Server) handleWhyTLS(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 64*1024)
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		_ = conn.Close()
-		return
-	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	f, err := proto.ReadFrame(br)
 	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil || f.Type != proto.TypeHello {
+		_ = conn.Close()
+		return
+	}
 
-	// Neutral v2 HTTP/1.1 streaming handshake (zero "whynet" strings even inside TLS).
-	tokHex := strings.TrimSpace(req.Header.Get("X-Session-Token"))
-	helloRaw, err := hex.DecodeString(tokHex)
+	hello, err := proto.DecodeHello(f.Payload)
 	if err != nil {
 		_ = conn.Close()
 		return
 	}
-	hello, err := proto.DecodeHello(helloRaw)
-	if err != nil {
+
+	if !s.verifyHello(hello, s.clock.Now()) {
+		s.logger.Printf("[whynet-server] WARN: WhyTLS inner auth failed from %s", conn.RemoteAddr())
 		_ = conn.Close()
 		return
 	}
 
-	now := s.clock.Now()
-	if !s.verifyHello(hello, now) {
-		s.logger.Printf("[whynet-server] WARN: TLS inner auth failed from %s", conn.RemoteAddr())
-		_ = conn.Close()
-		return
+	ackPad := 32 + proto.RandIntn(97)
+	ack := &proto.Frame{
+		Version: proto.Version2,
+		Type:    proto.TypeHelloAck,
+		Flags:   proto.FlagPadded,
+		Payload: proto.WrapPaddedPayload([]byte{0}, ackPad),
 	}
-
-	respHdr := fmt.Sprintf(
-		"HTTP/1.1 200 OK\r\n"+
-			"Content-Type: application/octet-stream\r\n"+
-			"Cache-Control: no-store\r\n"+
-			"X-Trace-Id: %s\r\n\r\n",
-		proto.RandHex(12+proto.RandIntn(24)),
-	)
-	if _, err := io.WriteString(conn, respHdr); err != nil {
+	if err := proto.WriteFrame(conn, ack); err != nil {
 		_ = conn.Close()
 		return
 	}
@@ -513,7 +534,7 @@ func (s *Server) verifyHello(hello proto.HelloPayload, now time.Time) bool {
 	}
 	maxSkew := int64(proto.AuthMaxSkewBuckets)
 	if s.clock.IsCalibrated() {
-		maxSkew = 8 // ±4 minutes when UTC clock is calibrated
+		maxSkew = 8
 	}
 	if skew <= maxSkew && expectedBucketDigest == hello.AuthDigest {
 		return true
@@ -557,7 +578,7 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		return
 	}
 	if !s.verifyHello(hello, s.clock.Now()) {
-		s.logger.Printf("[whynet-server] WARN: QUIC inner auth failed from %s", qconn.RemoteAddr())
+		s.logger.Printf("[whynet-server] WARN: Stealth-UDP inner auth failed from %s", qconn.RemoteAddr())
 		_ = qconn.CloseWithError(0, "")
 		return
 	}
@@ -591,7 +612,6 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Client -> Target
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(remote, st)
@@ -600,7 +620,6 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 		}
 	}()
 
-	// Target -> Client
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(st, remote)
