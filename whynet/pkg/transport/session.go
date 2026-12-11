@@ -36,7 +36,7 @@ type OpenTCPHandler func(stream *Stream, targetAddr string)
 // UDPDataHandler is invoked when a UDP relay packet arrives (via QUIC datagram or framed fallback).
 type UDPDataHandler func(assocID uint32, addr string, payload []byte)
 
-// Session binds a dynamic 1..4 parallel WhyTLS (TCP) connection pool and a Stealth-UDP (QUIC)
+// Session binds a dynamic 1..4 parallel WhyTLS (TCP) connection pool and a WhyUDP (QUIC)
 // lane under a single SessionID, providing bidirectional zero-drop TCP <-> UDP failover,
 // zero TCP head-of-line blocking, per-session dynamic anti-TLS-in-TLS padding, and native UDP relay.
 type Session struct {
@@ -69,7 +69,7 @@ type Session struct {
 	closed atomic.Bool
 }
 
-// NewSession creates a multi-path WhyNet v2.1 session (WhyTLS Pool + Stealth-UDP).
+// NewSession creates a multi-path WhyNet v2.1 session (WhyTLS Pool + WhyUDP).
 func NewSession(
 	parent context.Context,
 	id [proto.SessionIDSize]byte,
@@ -123,7 +123,7 @@ func (s *Session) IDHex() string {
 }
 
 // AttachLane attaches a WhyTLS lane into the parallel TLS pool (up to MaxTLSPoolSize)
-// or attaches/hot-replaces the Stealth-UDP lane, starting its background receive loops.
+// or attaches/hot-replaces the WhyUDP lane, starting its background receive loops.
 func (s *Session) AttachLane(lane *Lane) {
 	if s.closed.Load() {
 		_ = lane.Close()
@@ -299,7 +299,7 @@ func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration, shrinkIdle
 	}
 }
 
-// LaneSnapshot returns live aggregated telemetry of the WhyTLS pool and Stealth-UDP lane.
+// LaneSnapshot returns live aggregated telemetry of the WhyTLS pool and WhyUDP lane.
 func (s *Session) LaneSnapshot() (tlsStats LaneStats, udpStats LaneStats) {
 	s.laneMu.RLock()
 	tlsCopy := make([]*Lane, len(s.tlsLanes))
@@ -333,7 +333,7 @@ func (s *Session) LaneSnapshot() (tlsStats LaneStats, udpStats LaneStats) {
 	return tlsStats, udpStats
 }
 
-// HasAnyHealthyLane returns true if at least one WhyTLS or Stealth-UDP lane is active.
+// HasAnyHealthyLane returns true if at least one WhyTLS or WhyUDP lane is active.
 func (s *Session) HasAnyHealthyLane() bool {
 	s.laneMu.RLock()
 	ok := s.udpLane.IsHealthy()
@@ -381,7 +381,7 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// OpenTCP opens a new multiplexed TCP stream over WhyTLS Pool / Stealth-UDP.
+// OpenTCP opens a new multiplexed TCP stream over WhyTLS Pool / WhyUDP.
 func (s *Session) OpenTCP(ctx context.Context, targetAddr string) (*Stream, error) {
 	if s.closed.Load() {
 		return nil, ErrSessionClosed
@@ -474,7 +474,7 @@ func (s *Session) SendUDP(ctx context.Context, assocID uint32, targetAddr string
 	return s.sendFrame(ctx, f, false)
 }
 
-// sendFrame implements the WhyNet v2.1 Scheduler across the parallel WhyTLS pool and Stealth-UDP.
+// sendFrame implements the WhyNet v2.1 Scheduler across the parallel WhyTLS pool and WhyUDP.
 func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, _ bool) error {
 	if s.closed.Load() {
 		return ErrSessionClosed
@@ -547,7 +547,7 @@ func (s *Session) sendFrame(ctx context.Context, f *proto.Frame, _ bool) error {
 		return ul.WriteFrame(f)
 	}
 
-	// Both WhyTLS Pool and Stealth-UDP are healthy!
+	// Both WhyTLS Pool and WhyUDP are healthy!
 
 	// 4. Race mode: explicit dual-path redundancy for extreme lossy networks.
 	if s.Mode == proto.ModeRace {
@@ -854,7 +854,7 @@ func (s *Session) removeStream(id uint32) {
 }
 
 // Stream is a bidirectional ordered byte stream multiplexed across the Session's
-// parallel WhyTLS pool and Stealth-UDP lane.
+// parallel WhyTLS pool and WhyUDP lane.
 type Stream struct {
 	ID      uint32
 	session *Session

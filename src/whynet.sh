@@ -352,10 +352,10 @@ whynet_info() {
         st=$(_red_bg "stopped")
     fi
 
-    msg "\n-------------- WhyNet (WhyTLS 零SNI多连接池 + Stealth-UDP) -------------"
+    msg "\n-------------- WhyNet (WhyTLS 零SNI多连接池 + WhyUDP) -------------"
     msg "状态 (status)\t\t= $st"
     [[ $whynet_selfcheck_msg ]] && msg "本机握手自检\t\t= $(_green "$whynet_selfcheck_msg")"
-    msg "协议 (protocol)\t\t= \e[45mwhynet (WhyTLS TCP + Stealth-UDP 双通道)\e[0m"
+    msg "协议 (protocol)\t\t= \e[45mwhynet (WhyTLS TCP + WhyUDP 双通道)\e[0m"
     msg "地址 (address)\t\t= \e[45m${whynet_cur_addr}\e[0m"
     if [[ $whynet_cur_ext_port -gt 0 && $whynet_cur_ext_port != "$whynet_cur_port" ]]; then
         msg "TCP 本机/NAT 端口\t= \e[45m${whynet_cur_port} (NAT 外部 ${whynet_cur_ext_port})\e[0m"
@@ -369,7 +369,7 @@ whynet_info() {
             msg "UDP 独立端口 (QUIC)\t= \e[45m${whynet_cur_udp_port}\e[0m"
         fi
     else
-        msg "UDP 端口 (Stealth-UDP)\t= \e[45m${whynet_cur_share_udp_port} (同端口)\e[0m"
+        msg "UDP 端口 (WhyUDP)\t= \e[45m${whynet_cur_share_udp_port} (同端口)\e[0m"
     fi
     msg "加速模式 (mode)\t\t= \e[45m${whynet_cur_mode}\e[0m"
     msg "认证密钥 (token)\t= \e[45m${whynet_cur_token}\e[0m"

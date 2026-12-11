@@ -19,13 +19,13 @@ import (
 	"github.com/whypuss/why666/whynet/pkg/transport"
 )
 
-// Server runs WhyNet v2.1 (WhyTLS Ghost-TCP + Stealth-UDP) dual-plane listeners:
+// Server runs WhyNet v2.1 (WhyTLS Ghost-TCP + WhyUDP) dual-plane listeners:
 //   - WhyTLS (TCP): Zero-SNI Ghost Gate (32B ClientHello SessionID HMAC + anti-replay).
 //     Unauthorized or replayed TCP probes NEVER receive a ServerHello or self-signed
 //     certificate — they hit the Ghost Blackhole with zero third-party SNI dependency.
 //     Authenticated clients use pipelined zero-extra-RTT binary handshakes, dynamic
 //     per-session padding curves, and 1..4 parallel TLS connection pooling.
-//   - Stealth-UDP (QUIC): Authenticated QUIC-1RTT StealthPacketConn wrapper. Unauthorized
+//   - WhyUDP (QUIC): Authenticated QUIC-1RTT StealthPacketConn wrapper. Unauthorized
 //     or replayed UDP/QUIC probes are 100% silently dropped before reaching quic-go.
 type Server struct {
 	cfg     *proto.ServerConfig
@@ -67,7 +67,7 @@ func (ss *serverSession) closeAllUDP() {
 	}
 }
 
-// New creates a WhyNet v2.1 (WhyTLS + Stealth-UDP) dual-plane server from cfg.
+// New creates a WhyNet v2.1 (WhyTLS + WhyUDP) dual-plane server from cfg.
 func New(cfg *proto.ServerConfig, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.Default()
@@ -136,7 +136,7 @@ func (s *Server) TCPAddr() string {
 	return ""
 }
 
-// UDPAddr returns the bound Stealth-UDP (QUIC) listening address, or empty if disabled/unavailable.
+// UDPAddr returns the bound WhyUDP (QUIC) listening address, or empty if disabled/unavailable.
 func (s *Server) UDPAddr() string {
 	if s.quicLn != nil {
 		return s.quicLn.Addr().String()
@@ -144,7 +144,7 @@ func (s *Server) UDPAddr() string {
 	return ""
 }
 
-// Start binds WhyTLS (Ghost Gate -> TLS 1.3) and Stealth-UDP (StealthPacketConn -> QUIC)
+// Start binds WhyTLS (Ghost Gate -> TLS 1.3) and WhyUDP (StealthPacketConn -> QUIC)
 // sockets and begins serving. Degrades gracefully if either transport fails to bind.
 func (s *Server) Start() error {
 	listenAddr := s.cfg.Listen
@@ -172,7 +172,7 @@ func (s *Server) Start() error {
 			if !s.cfg.UDPEnabled() {
 				return tcpErr
 			}
-			s.logger.Printf("[whynet-server] WARN: WhyTLS listener on %s unavailable (%v); trying Stealth-UDP", listenAddr, err)
+			s.logger.Printf("[whynet-server] WARN: WhyTLS listener on %s unavailable (%v); trying WhyUDP", listenAddr, err)
 		} else {
 			s.tcpLn = ln
 			if s.cfg.UDPListen == "" {
@@ -214,9 +214,9 @@ func (s *Server) Start() error {
 		if err != nil {
 			udpErr = fmt.Errorf("listen quic %s: %w", quicAddr, err)
 			if s.tcpLn == nil {
-				return fmt.Errorf("both WhyTLS and Stealth-UDP listeners failed (tcp=%v, udp=%v)", tcpErr, udpErr)
+				return fmt.Errorf("both WhyTLS and WhyUDP listeners failed (tcp=%v, udp=%v)", tcpErr, udpErr)
 			}
-			s.logger.Printf("[whynet-server] WARN: Stealth-UDP listener on %s unavailable (%v); running in WhyTLS mode", quicAddr, err)
+			s.logger.Printf("[whynet-server] WARN: WhyUDP listener on %s unavailable (%v); running in WhyTLS mode", quicAddr, err)
 		}
 	}
 
@@ -232,7 +232,7 @@ func (s *Server) Start() error {
 	}
 	go s.reapSessionsLoop()
 
-	s.logger.Printf("[whynet-server] WhyNet v2.1 (WhyTLS Ghost-TCP + Stealth-UDP) listening TCP=%q (enabled=%v) UDP=%q (enabled=%v) default_mode=%s",
+	s.logger.Printf("[whynet-server] WhyNet v2.1 (WhyTLS Ghost-TCP + WhyUDP) listening TCP=%q (enabled=%v) UDP=%q (enabled=%v) default_mode=%s",
 		s.TCPAddr(), s.tcpLn != nil, s.UDPAddr(), s.quicLn != nil, s.cfg.Mode)
 	return nil
 }
@@ -578,7 +578,7 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		return
 	}
 	if !s.verifyHello(hello, s.clock.Now()) {
-		s.logger.Printf("[whynet-server] WARN: Stealth-UDP inner auth failed from %s", qconn.RemoteAddr())
+		s.logger.Printf("[whynet-server] WARN: WhyUDP inner auth failed from %s", qconn.RemoteAddr())
 		_ = qconn.CloseWithError(0, "")
 		return
 	}
