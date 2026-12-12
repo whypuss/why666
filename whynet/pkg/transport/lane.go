@@ -47,18 +47,21 @@ type Lane struct {
 
 	writeMu sync.Mutex
 
-	healthy       atomic.Bool
-	closed        atomic.Bool
-	activeStreams atomic.Int32
-	rttNs         atomic.Int64
-	jitterNs atomic.Int64
-	inFlight atomic.Int64
-	bytesTx  atomic.Uint64
-	bytesRx  atomic.Uint64
-	framesTx     atomic.Uint64
-	framesRx     atomic.Uint64
-	lastSeen     atomic.Int64
-	lastDataNano atomic.Int64
+	healthy        atomic.Bool
+	closed         atomic.Bool
+	activeStreams  atomic.Int32
+	rttNs          atomic.Int64
+	minRttNs       atomic.Int64
+	rttSamples     atomic.Uint32
+	inflatedStreak atomic.Int32
+	jitterNs       atomic.Int64
+	inFlight       atomic.Int64
+	bytesTx        atomic.Uint64
+	bytesRx        atomic.Uint64
+	framesTx       atomic.Uint64
+	framesRx       atomic.Uint64
+	lastSeen       atomic.Int64
+	lastDataNano   atomic.Int64
 }
 
 // NewLane creates a healthy transport lane.
@@ -243,16 +246,21 @@ func (l *Lane) ReadFrame() (*proto.Frame, error) {
 	return f, nil
 }
 
-// RecordRTT updates EWMA RTT and jitter from a PING/PONG sample.
+// RecordRTT updates EWMA RTT, minRTT baseline, and jitter from a real PING/PONG sample.
 func (l *Lane) RecordRTT(sample time.Duration) {
 	if sample <= 0 {
 		sample = 100 * time.Microsecond
 	}
-	prev := time.Duration(l.rttNs.Load())
-	if prev <= 0 {
+	n := l.rttSamples.Add(1)
+	if n == 1 {
+		// Seed directly from the first real sample (no fake 20ms/25ms placeholder skew!).
 		l.rttNs.Store(int64(sample))
+		l.minRttNs.Store(int64(sample))
+		l.jitterNs.Store(0)
+		l.lastSeen.Store(time.Now().UnixNano())
 		return
 	}
+	prev := time.Duration(l.rttNs.Load())
 	next := (prev*3 + sample) / 4
 	diff := sample - prev
 	if diff < 0 {
@@ -263,7 +271,59 @@ func (l *Lane) RecordRTT(sample time.Duration) {
 
 	l.rttNs.Store(int64(next))
 	l.jitterNs.Store(int64(nextJit))
+	for {
+		curMin := l.minRttNs.Load()
+		if curMin > 0 && int64(sample) >= curMin {
+			break
+		}
+		if l.minRttNs.CompareAndSwap(curMin, int64(sample)) {
+			break
+		}
+	}
 	l.lastSeen.Store(time.Now().UnixNano())
+}
+
+// UpdateMeltState evaluates sustained severe RTT inflation against this lane's own
+// minRTT baseline AND a healthy peer lane, avoiding false triggers during normal
+// full-speed download bufferbloat or before both lanes have real RTT samples.
+func (l *Lane) UpdateMeltState(peer *Lane) {
+	if l == nil || peer == nil || !peer.IsHealthy() {
+		if l != nil {
+			l.inflatedStreak.Store(0)
+		}
+		return
+	}
+	if l.rttSamples.Load() < 2 || peer.rttSamples.Load() < 2 {
+		l.inflatedStreak.Store(0)
+		return
+	}
+	curRTT := time.Duration(l.rttNs.Load())
+	minRTT := time.Duration(l.minRttNs.Load())
+	peerRTT := time.Duration(peer.rttNs.Load())
+	if minRTT <= 0 {
+		minRTT = curRTT
+	}
+	// Require BOTH severe self-inflation (>3x minRTT AND >+250ms) AND severe gap vs peer (>2.5x AND >+180ms).
+	selfSevere := curRTT > minRTT*3 && curRTT-minRTT > 250*time.Millisecond
+	peerSevere := peerRTT > 0 && curRTT*2 > peerRTT*5 && curRTT-peerRTT > 180*time.Millisecond
+	if selfSevere && peerSevere {
+		if l.inflatedStreak.Load() < 5 {
+			l.inflatedStreak.Add(1)
+		}
+	} else {
+		l.inflatedStreak.Store(0)
+	}
+}
+
+// IsMelted returns true only after 2 consecutive severe RTT-inflation samples.
+func (l *Lane) IsMelted(peer *Lane) bool {
+	if l == nil || peer == nil || !peer.IsHealthy() {
+		return false
+	}
+	if l.rttSamples.Load() < 2 || peer.rttSamples.Load() < 2 {
+		return false
+	}
+	return l.inflatedStreak.Load() >= 2
 }
 
 // Score returns a scheduling cost (lower is better) balancing RTT, jitter, and in-flight load.

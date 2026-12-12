@@ -21,7 +21,7 @@ import (
 )
 
 var (
-	Version   = "v2.2.2"
+	Version   = "v2.2.3"
 	GitCommit = "dev"
 )
 

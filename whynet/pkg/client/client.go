@@ -161,14 +161,20 @@ func (c *Client) Connect(ctx context.Context) error {
 	if wantTLS {
 		expected++
 		go func() {
-			err := c.dialAndAttachTLS(ctx)
+			// Derive from c.ctx (not ephemeral caller ctx) so returning early on the faster lane
+			// never cancels the slower standby lane's handshake!
+			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			defer cancel()
+			err := c.dialAndAttachTLS(dctx)
 			resCh <- dialRes{kind: transport.LaneTLS, err: err}
 		}()
 	}
 	if wantUDP {
 		expected++
 		go func() {
-			err := c.dialAndAttachUDP(ctx)
+			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			defer cancel()
+			err := c.dialAndAttachUDP(dctx)
 			resCh <- dialRes{kind: transport.LaneUDP, err: err}
 		}()
 	}
@@ -176,9 +182,18 @@ func (c *Client) Connect(ctx context.Context) error {
 	var tlsErr, udpErr error
 	received := 0
 
-	// True Happy Eyeballs instant failover: return IMMEDIATELY as soon as EITHER
-	// TCP (TLS) OR UDP (QUIC) connects, while the second lane finishes dialing in
-	// the background without blocking!
+	// Happy Eyeballs with WhyUDP preference:
+	// - If WhyUDP finishes first, return IMMEDIATELY (WhyTLS finishes silently in background).
+	// - If WhyTLS finishes first in hybrid/udp mode, wait up to 150ms for WhyUDP so the very
+	//   first streams / speed tests land directly on WhyUDP instead of single-lane WhyTLS.
+	var udpGrace <-chan time.Time
+	var udpGraceTimer *time.Timer
+	defer func() {
+		if udpGraceTimer != nil {
+			udpGraceTimer.Stop()
+		}
+	}()
+
 	for received < expected {
 		select {
 		case r := <-resCh:
@@ -189,8 +204,17 @@ func (c *Client) Connect(ctx context.Context) error {
 				udpErr = r.err
 			}
 			if r.err == nil {
-				goto connected
+				if r.kind == transport.LaneUDP || !wantUDP || received >= expected {
+					goto connected
+				}
+				// WhyTLS connected first while WhyUDP is still handshaking: brief 150ms grace.
+				if udpGraceTimer == nil {
+					udpGraceTimer = time.NewTimer(150 * time.Millisecond)
+					udpGrace = udpGraceTimer.C
+				}
 			}
+		case <-udpGrace:
+			goto connected
 		case <-ctx.Done():
 			goto connected
 		}

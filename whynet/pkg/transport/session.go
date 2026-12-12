@@ -456,11 +456,9 @@ func (s *Session) OpenTCPConn(ctx context.Context, targetAddr string) (ProxyConn
 
 	// 3. Hybrid Single-Primary + Instant Failover (low dual-plane correlation):
 	//    - Normally route 100% of flows over WhyUDP while WhyTLS stays on 1 silent warm standby.
-	//    - If WhyUDP trips the RTT-inflation melt-breaker (e.g. peak-hour ISP UDP QoS) or fails
-	//      to open a stream, switch cleanly to the WhyTLS 1-to-1 pool with 0ms failover.
-	tScore := tl.Score()
-	uScore := ul.Score()
-	useNativeUDP := uScore <= tScore*1.8
+	//    - Only melt over to WhyTLS after sustained severe WhyUDP RTT inflation (2+ probes >3x minRTT
+	//      and >2.5x WhyTLS RTT) so normal full-speed download bufferbloat NEVER false-triggers!
+	useNativeUDP := !ul.IsMelted(tl)
 
 	if useNativeUDP {
 		conn, err := s.openNativeQUICStream(ctx, ul, targetAddr)
@@ -921,6 +919,12 @@ func (s *Session) dispatchFrame(lane *Lane, f *proto.Frame) {
 			sent := int64(binary.BigEndian.Uint64(f.Payload))
 			rtt := time.Duration(time.Now().UnixNano() - sent)
 			lane.RecordRTT(rtt)
+			if lane.Kind == LaneUDP {
+				s.laneMu.RLock()
+				tl := s.pickBestTLSLaneLocked()
+				s.laneMu.RUnlock()
+				lane.UpdateMeltState(tl)
+			}
 		}
 
 	case proto.TypeOpenTCP:
