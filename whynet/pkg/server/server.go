@@ -715,9 +715,7 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 	defer remote.Close()
 
 	ackPad := 32 + proto.RandIntn(65)
-	if err := proto.WriteNativeOpenAck(stream, nil, ackPad); err != nil {
-		return
-	}
+	ackWriter := &earlyNativeAckWriter{stream: stream, padLen: ackPad}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -736,14 +734,42 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 	go func() {
 		defer wg.Done()
 		bp := relayCopyPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(stream, remote, *bp)
+		n, _ := io.CopyBuffer(ackWriter, remote, *bp)
 		relayCopyPool.Put(bp)
+		_ = ackWriter.flushIfNeeded()
 		if n > 0 {
 			lane.RecordNativeBytes(uint64(n), 0)
 		}
 		_ = stream.Close()
 	}()
 	wg.Wait()
+}
+
+// earlyNativeAckWriter coalesces [NativeOpenAck(OK) + first response chunk] into
+// ONE single QUIC stream write, matching Hysteria2's zero-extra-packet serverConn.
+type earlyNativeAckWriter struct {
+	stream  *quic.Stream
+	padLen  int
+	ackSent bool
+}
+
+func (w *earlyNativeAckWriter) Write(p []byte) (int, error) {
+	if !w.ackSent {
+		w.ackSent = true
+		if err := proto.WriteNativeOpenAckWithData(w.stream, w.padLen, p); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	return w.stream.Write(p)
+}
+
+func (w *earlyNativeAckWriter) flushIfNeeded() error {
+	if w.ackSent {
+		return nil
+	}
+	w.ackSent = true
+	return proto.WriteNativeOpenAck(w.stream, nil, w.padLen)
 }
 
 type serverNativeConn struct {

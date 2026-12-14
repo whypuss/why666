@@ -441,8 +441,8 @@ func DefaultQUICConfig() *quic.Config {
 	connWin := QUICConnWindow()
 	return &quic.Config{
 		HandshakeIdleTimeout:           10 * time.Second,
-		MaxIdleTimeout:                 60 * time.Second,
-		KeepAlivePeriod:                0,
+		MaxIdleTimeout:                 45 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,

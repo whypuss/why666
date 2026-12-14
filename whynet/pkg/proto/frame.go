@@ -416,6 +416,34 @@ func WriteNativeOpenTCP(w io.Writer, targetAddr string, padLen int) error {
 	return err
 }
 
+// WriteNativeOpenTCPWithData coalesces the NativeOpenTCP header and initial application
+// payload (e.g. TLS ClientHello or HTTP GET) into ONE single QUIC stream write (0-RTT!).
+func WriteNativeOpenTCPWithData(w io.Writer, targetAddr string, padLen int, data []byte) error {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	hdrLen := 6 + len(enc) + padLen
+	buf := make([]byte, hdrLen+len(data))
+	buf[0] = Version2
+	buf[1] = TypeOpenTCP
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(enc)))
+	copy(buf[4:4+len(enc)], enc)
+	binary.BigEndian.PutUint16(buf[4+len(enc):6+len(enc)], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[6+len(enc) : hdrLen])
+	}
+	copy(buf[hdrLen:], data)
+	_, err = w.Write(buf)
+	return err
+}
+
 func ReadNativeOpenTCP(r io.Reader) (string, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -474,6 +502,27 @@ func WriteNativeOpenAck(w io.Writer, dialErr error, padLen int) error {
 	if padLen > 0 {
 		_, _ = rand.Read(buf[3:])
 	}
+	_, err := w.Write(buf)
+	return err
+}
+
+// WriteNativeOpenAckWithData coalesces NativeOpenAck(OK) and the first response chunk
+// into ONE single QUIC stream write (eliminating standalone small Ack packets).
+func WriteNativeOpenAckWithData(w io.Writer, padLen int, data []byte) error {
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	hdrLen := 3 + padLen
+	buf := make([]byte, hdrLen+len(data))
+	buf[0] = 0
+	binary.BigEndian.PutUint16(buf[1:3], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[3:hdrLen])
+	}
+	copy(buf[hdrLen:], data)
 	_, err := w.Write(buf)
 	return err
 }

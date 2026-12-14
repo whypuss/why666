@@ -308,6 +308,12 @@ func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration) {
 		if !l.IsHealthy() {
 			continue
 		}
+		// WhyUDP native QUIC lanes rely on quic-go's transport-level KeepAlivePeriod (15s)
+		// & MaxIdleTimeout (45s), which track BOTH upload and download ACKs at zero overhead
+		// and NEVER falsely kill an active 10s upload stream!
+		if l.Kind == LaneUDP && l.QUICConn() != nil {
+			continue
+		}
 		idle := l.IdleDuration()
 		if idle > silentTimeout {
 			_ = l.Close()
@@ -491,43 +497,75 @@ func (s *Session) openNativeQUICStream(ctx context.Context, ul *Lane, targetAddr
 	if qconn == nil {
 		return nil, ErrNoHealthyLane
 	}
-	qst, err := qconn.OpenStreamSync(ctx)
+	qst, err := qconn.OpenStream()
 	if err != nil {
-		return nil, err
+		qst, err = qconn.OpenStreamSync(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	padLen := 32 + proto.RandIntn(65)
-	_ = qst.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := proto.WriteNativeOpenTCP(qst, targetAddr, padLen); err != nil {
-		qst.CancelRead(0)
-		qst.CancelWrite(0)
-		return nil, err
-	}
-	if err := proto.ReadNativeOpenAck(qst); err != nil {
-		qst.CancelRead(0)
-		qst.CancelWrite(0)
-		return nil, err
-	}
-	_ = qst.SetDeadline(time.Time{})
-
 	s.activeNative.Add(1)
 	return &NativeQUICStream{
-		stream:  qst,
-		lane:    ul,
-		session: s,
+		stream:     qst,
+		targetAddr: targetAddr,
+		lane:       ul,
+		session:    s,
 	}, nil
 }
 
-// NativeQUICStream wraps an independent native QUIC stream as a zero-framing ProxyConn.
+// NativeQUICStream wraps an independent native QUIC stream as a 0-RTT EarlyConn ProxyConn:
+//   - Dial returns in 0ms without blocking for a cross-border OpenAck RTT.
+//   - First Write(p) coalesces [NativeOpenTCP(targetAddr) + p] into ONE single QUIC packet.
+//   - First Read(p) lazily parses NativeOpenAck (and auto-flushes NativeOpenTCP first if
+//     the caller is a server-speaks-first protocol that calls Read before Write).
 type NativeQUICStream struct {
-	stream  *quic.Stream
-	lane    *Lane
-	session *Session
-	closed  atomic.Bool
+	stream     *quic.Stream
+	targetAddr string
+	lane       *Lane
+	session    *Session
+
+	writeMu   sync.Mutex
+	reqSent   atomic.Bool
+	readMu    sync.Mutex
+	ackRead   bool
+	closed    atomic.Bool
 }
 
 var _ ProxyConn = (*NativeQUICStream)(nil)
 
+func (n *NativeQUICStream) ensureReqSent() error {
+	if n.reqSent.Load() {
+		return nil
+	}
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	if n.reqSent.Load() {
+		return nil
+	}
+	padLen := 32 + proto.RandIntn(65)
+	if err := proto.WriteNativeOpenTCP(n.stream, n.targetAddr, padLen); err != nil {
+		return err
+	}
+	n.reqSent.Store(true)
+	return nil
+}
+
 func (n *NativeQUICStream) Read(p []byte) (int, error) {
+	if !n.ackRead {
+		n.readMu.Lock()
+		if !n.ackRead {
+			if err := n.ensureReqSent(); err != nil {
+				n.readMu.Unlock()
+				return 0, err
+			}
+			if err := proto.ReadNativeOpenAck(n.stream); err != nil {
+				n.readMu.Unlock()
+				return 0, err
+			}
+			n.ackRead = true
+		}
+		n.readMu.Unlock()
+	}
 	nr, err := n.stream.Read(p)
 	if nr > 0 {
 		n.lane.RecordNativeBytes(0, uint64(nr))
@@ -536,6 +574,25 @@ func (n *NativeQUICStream) Read(p []byte) (int, error) {
 }
 
 func (n *NativeQUICStream) Write(p []byte) (int, error) {
+	if !n.reqSent.Load() {
+		n.writeMu.Lock()
+		if !n.reqSent.Load() {
+			padLen := 32 + proto.RandIntn(65)
+			err := proto.WriteNativeOpenTCPWithData(n.stream, n.targetAddr, padLen, p)
+			if err == nil {
+				n.reqSent.Store(true)
+			}
+			n.writeMu.Unlock()
+			if err != nil {
+				return 0, err
+			}
+			if len(p) > 0 {
+				n.lane.RecordNativeBytes(uint64(len(p)), 0)
+			}
+			return len(p), nil
+		}
+		n.writeMu.Unlock()
+	}
 	nw, err := n.stream.Write(p)
 	if nw > 0 {
 		n.lane.RecordNativeBytes(uint64(nw), 0)

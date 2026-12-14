@@ -20,6 +20,7 @@ import (
 	"time"
 
 	utls "github.com/metacubex/utls"
+	"golang.org/x/crypto/blake2b"
 )
 
 const (
@@ -371,7 +372,14 @@ func NewWhyTLSPadProfile(token string, sessionID [SessionIDSize]byte) WhyTLSPadP
 
 var udpBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 4096)
+		b := make([]byte, 2048)
+		return &b
+	},
+}
+
+var gsoBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65536)
 		return &b
 	},
 }
@@ -396,11 +404,18 @@ type StealthPacketConn struct {
 	saltSeq    atomic.Uint32
 }
 
-// NewStealthPacketConn wraps base with WhyNet v2 authenticated QUIC-masking obfuscation.
-func NewStealthPacketConn(base net.PacketConn, token string, isServer bool) *StealthPacketConn {
+// NewStealthPacketConn wraps base with WhyNet v3 Turbo authenticated QUIC-masking obfuscation.
+// On Linux/Android/macOS/FreeBSD, when base is a *net.UDPConn (or OOBCapablePacketConn),
+// it returns an OOB+GSO+recvmmsg-capable wrapper so quic-go retains full kernel batching!
+func NewStealthPacketConn(base net.PacketConn, token string, isServer bool) net.PacketConn {
+	s := newStealthPacketConnCore(base, token, isServer)
+	return wrapStealthOOB(s, base)
+}
+
+func newStealthPacketConnCore(base net.PacketConn, token string, isServer bool) *StealthPacketConn {
 	s := &StealthPacketConn{
 		PacketConn: base,
-		key:        sha256.Sum256([]byte("whynet-v2-udp-v1:" + token)),
+		key:        blake2b.Sum256([]byte("whynet-v3-udp:" + token)),
 		isServer:   isServer,
 	}
 	if isServer {
@@ -435,48 +450,27 @@ func (s *StealthPacketConn) nextSalt() [8]byte {
 	return salt
 }
 
-func (s *StealthPacketConn) keystreamBlock(salt [8]byte, blockIdx uint32) [32]byte {
-	var in [32 + 8 + 4]byte
+// keystreamBlock derives 32 pseudorandom bytes in ONE single BLAKE2b-256 call:
+//   - blockIdx == 0: [0:2]=encLen mask, [2:24]=22B QUIC header mask, [24:32]=8B MAC tag!
+//   - blockIdx >= 1: 32B full-payload mask for Long-Header Initial/Handshake packets.
+func (s *StealthPacketConn) keystreamBlock(hdrByte byte, salt [8]byte, totalLen int, blockIdx uint32) [32]byte {
+	var in [32 + 8 + 1 + 2 + 4]byte
 	copy(in[0:32], s.key[:])
 	copy(in[32:40], salt[:])
-	binary.BigEndian.PutUint32(in[40:44], blockIdx)
-	return sha256.Sum256(in[:])
+	in[40] = hdrByte
+	binary.BigEndian.PutUint16(in[41:43], uint16(totalLen))
+	binary.BigEndian.PutUint32(in[43:47], blockIdx)
+	return blake2b.Sum256(in[:])
 }
 
-func (s *StealthPacketConn) computePacketTag(hdrByte byte, salt [8]byte, encLen uint16, maskedHead []byte, totalLen int) [8]byte {
-	// Zero-allocation stack-array MAC (eliminates sha256.New() heap alloc on every UDP packet!).
-	var in [32 + 14 + 48]byte
-	copy(in[0:32], s.key[:])
-	in[32] = 'M'
-	in[33] = hdrByte
-	copy(in[34:42], salt[:])
-	binary.BigEndian.PutUint16(in[42:44], encLen)
-	binary.BigEndian.PutUint16(in[44:46], uint16(totalLen))
-	headLen := len(maskedHead)
-	if headLen > 48 {
-		headLen = 48
-	}
-	copy(in[46:46+headLen], maskedHead[:headLen])
-	sum := sha256.Sum256(in[:46+headLen])
-	var tag [8]byte
-	copy(tag[:], sum[:8])
-	return tag
-}
-
-func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if len(p) > 65000 {
-		return 0, fmt.Errorf("whynet stealth udp packet too large: %d", len(p))
-	}
-
+// encodePacket writes a WhyNet v3 Turbo stealth UDP packet into dst (which must have
+// capacity >= StealthUDPHeaderSize + len(p) + 64) and returns the total written length.
+func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 	salt := s.nextSalt()
 	isLongHeader := (p[0] & 0x80) != 0
 
-	// Randomize QUIC Initial/Handshake packet sizes while respecting path MTU.
 	padLen := 0
-	if isLongHeader {
+	if isLongHeader && allowPad {
 		maxPad := MaxStealthUDPPacketSize - StealthUDPHeaderSize - len(p)
 		if maxPad > 64 {
 			maxPad = 64
@@ -489,21 +483,16 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	totalLen := StealthUDPHeaderSize + len(p) + padLen
-	var bufPtr *[]byte
-	var out []byte
-	if totalLen <= 4096 {
-		bufPtr = udpBufPool.Get().(*[]byte)
-		out = (*bufPtr)[:totalLen]
-	} else {
-		out = make([]byte, totalLen)
-	}
+	out := dst[:totalLen]
 
 	// Byte 0: QUIC 1-RTT Short Header lookalike (01xxxxxx, Fixed Bit = 1).
 	hdrByte := byte(0x40 | (salt[0] & 0x3F))
 	out[0] = hdrByte
 	copy(out[1:9], salt[:])
 
-	ks0 := s.keystreamBlock(salt, 0)
+	// Single-pass BLAKE2b-256: derives length mask + 22B header mask + 8B MAC tag!
+	ks0 := s.keystreamBlock(hdrByte, salt, totalLen, 0)
+	copy(out[9:17], ks0[24:32])
 	encLen := uint16(len(p)) ^ binary.BigEndian.Uint16(ks0[0:2])
 	binary.BigEndian.PutUint16(out[17:19], encLen)
 
@@ -511,9 +500,8 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	copy(dstPayload, p)
 
 	if isLongHeader {
-		// Full XOR mask for Initial/Handshake packets so SNI/ALPN/cert are 100% opaque.
 		n := len(dstPayload)
-		first := 30
+		first := 22
 		if first > n {
 			first = n
 		}
@@ -523,7 +511,7 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		off := first
 		var blk uint32 = 1
 		for off < n {
-			ks := s.keystreamBlock(salt, blk)
+			ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
 			blk++
 			lim := off + 32
 			if lim > n {
@@ -534,19 +522,18 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			}
 			off = lim
 		}
-		// Fill random-looking padding bytes from next keystream blocks (zero rand syscall).
 		padDst := out[StealthUDPHeaderSize+len(p):]
 		poff := 0
 		for poff < len(padDst) {
-			ks := s.keystreamBlock(salt, blk)
+			ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
 			blk++
 			copied := copy(padDst[poff:], ks[:])
 			poff += copied
 		}
 	} else {
-		// 1-RTT bulk packet: mask only first 30 bytes (QUIC header/DCID/PN);
+		// 1-RTT bulk packet: mask only first 22 bytes (QUIC header/DCID/PN);
 		// payload is already AEAD-encrypted by QUIC TLS 1.3.
-		lim := 30
+		lim := 22
 		if lim > len(dstPayload) {
 			lim = len(dstPayload)
 		}
@@ -554,11 +541,94 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			dstPayload[i] ^= ks0[2+i]
 		}
 	}
+	return totalLen
+}
 
-	tag := s.computePacketTag(hdrByte, salt, encLen, dstPayload, totalLen)
-	copy(out[9:17], tag[:])
+// decodePacketInPlace verifies and unmasks a received stealth packet in-place inside raw,
+// shifting the plaintext QUIC payload to raw[:origLen] with zero allocations.
+func (s *StealthPacketConn) decodePacketInPlace(raw []byte) (int, bool) {
+	n := len(raw)
+	if n < StealthUDPHeaderSize+1 {
+		return 0, false
+	}
+	hdrByte := raw[0]
+	var salt [8]byte
+	copy(salt[:], raw[1:9])
+	gotTag := raw[9:17]
+	encLen := binary.BigEndian.Uint16(raw[17:19])
 
-	_, err := s.PacketConn.WriteTo(out, addr)
+	ks0 := s.keystreamBlock(hdrByte, salt, n, 0)
+	if subtle.ConstantTimeCompare(gotTag, ks0[24:32]) != 1 {
+		// Unauthenticated UDP probe -> silent drop!
+		return 0, false
+	}
+	origLen := int(encLen ^ binary.BigEndian.Uint16(ks0[0:2]))
+	if origLen <= 0 || StealthUDPHeaderSize+origLen > n {
+		return 0, false
+	}
+
+	firstByte := raw[StealthUDPHeaderSize] ^ ks0[2]
+	isLongHeader := (firstByte & 0x80) != 0
+	if s.isServer && isLongHeader {
+		if !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
+			return 0, false
+		}
+	}
+
+	// Shift payload in-place to raw[:origLen] (memmove-safe overlap in Go copy).
+	copy(raw[:origLen], raw[StealthUDPHeaderSize:StealthUDPHeaderSize+origLen])
+	if isLongHeader {
+		first := 22
+		if first > origLen {
+			first = origLen
+		}
+		for i := 0; i < first; i++ {
+			raw[i] ^= ks0[2+i]
+		}
+		off := first
+		var blk uint32 = 1
+		for off < origLen {
+			ks := s.keystreamBlock(hdrByte, salt, n, blk)
+			blk++
+			lim := off + 32
+			if lim > origLen {
+				lim = origLen
+			}
+			for i := off; i < lim; i++ {
+				raw[i] ^= ks[i-off]
+			}
+			off = lim
+		}
+	} else {
+		lim := 22
+		if lim > origLen {
+			lim = origLen
+		}
+		for i := 0; i < lim; i++ {
+			raw[i] ^= ks0[2+i]
+		}
+	}
+	return origLen, true
+}
+
+func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) > 65000 {
+		return 0, fmt.Errorf("whynet stealth udp packet too large: %d", len(p))
+	}
+	need := StealthUDPHeaderSize + len(p) + 64
+	var bufPtr *[]byte
+	var dst []byte
+	if need <= 2048 {
+		bufPtr = udpBufPool.Get().(*[]byte)
+		dst = *bufPtr
+	} else {
+		dst = make([]byte, need)
+	}
+	totalLen := s.encodePacket(dst, p, true)
+	_, err := s.PacketConn.WriteTo(dst[:totalLen], addr)
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
 	}
@@ -569,86 +639,33 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if len(p) >= MaxStealthUDPPacketSize+64 {
+		// Zero-pool in-place fast path!
+		for {
+			n, addr, err := s.PacketConn.ReadFrom(p)
+			if err != nil {
+				return 0, addr, err
+			}
+			if origLen, ok := s.decodePacketInPlace(p[:n]); ok {
+				return origLen, addr, nil
+			}
+		}
+	}
 	bufPtr := udpBufPool.Get().(*[]byte)
 	defer udpBufPool.Put(bufPtr)
 	raw := *bufPtr
-
 	for {
 		n, addr, err := s.PacketConn.ReadFrom(raw)
 		if err != nil {
 			return 0, addr, err
 		}
-		// Any short or malformed packet is silently dropped (zero response to probers).
-		if n < StealthUDPHeaderSize+1 {
-			continue
-		}
-
-		hdrByte := raw[0]
-		var salt [8]byte
-		copy(salt[:], raw[1:9])
-		gotTag := raw[9:17]
-		encLen := binary.BigEndian.Uint16(raw[17:19])
-
-		ks0 := s.keystreamBlock(salt, 0)
-		origLen := int(encLen ^ binary.BigEndian.Uint16(ks0[0:2]))
-		if origLen <= 0 || StealthUDPHeaderSize+origLen > n {
-			continue
-		}
-
-		maskedPayload := raw[StealthUDPHeaderSize : StealthUDPHeaderSize+origLen]
-		expTag := s.computePacketTag(hdrByte, salt, encLen, maskedPayload, n)
-		if subtle.ConstantTimeCompare(gotTag, expTag[:]) != 1 {
-			// Unauthenticated UDP probe -> silent drop!
-			continue
-		}
-
-		firstByte := maskedPayload[0] ^ ks0[2]
-		isLongHeader := (firstByte & 0x80) != 0
-		if s.isServer && isLongHeader {
-			if !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
-				// Replayed QUIC Initial probe -> silent drop!
-				continue
+		if origLen, ok := s.decodePacketInPlace(raw[:n]); ok {
+			if origLen > len(p) {
+				origLen = len(p)
 			}
+			copy(p[:origLen], raw[:origLen])
+			return origLen, addr, nil
 		}
-
-		if origLen > len(p) {
-			origLen = len(p)
-		}
-		copy(p[:origLen], maskedPayload[:origLen])
-
-		if isLongHeader {
-			first := 30
-			if first > origLen {
-				first = origLen
-			}
-			for i := 0; i < first; i++ {
-				p[i] ^= ks0[2+i]
-			}
-			off := first
-			var blk uint32 = 1
-			for off < origLen {
-				ks := s.keystreamBlock(salt, blk)
-				blk++
-				lim := off + 32
-				if lim > origLen {
-					lim = origLen
-				}
-				for i := off; i < lim; i++ {
-					p[i] ^= ks[i-off]
-				}
-				off = lim
-			}
-		} else {
-			lim := 30
-			if lim > origLen {
-				lim = origLen
-			}
-			for i := 0; i < lim; i++ {
-				p[i] ^= ks0[2+i]
-			}
-		}
-
-		return origLen, addr, nil
 	}
 }
 
