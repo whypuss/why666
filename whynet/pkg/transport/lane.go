@@ -16,6 +16,7 @@ import (
 	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
 	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/whypuss/why666/whynet/pkg/proto"
+	"github.com/whypuss/why666/whynet/pkg/transport/whybbr"
 )
 
 // LaneKind identifies the underlying transport plane.
@@ -387,21 +388,25 @@ func (l *Lane) Stats() LaneStats {
 	}
 }
 
-// ApplyWhyUDPCongestion replaces quic-go's timid default Cubic/Reno congestion control
-// with BBRv2 (default: ProfileStandard on normal hosts, ProfileConservative on <1GB
-// low-memory NAT VPS for minimal jitter & bufferbloat) or Hysteria2 Brutal when
-// explicitly requested (or when mbps > 0 on normal-memory hosts unless WHYNET_CC=bbr2).
+// ApplyWhyUDPCongestion installs WhyNet's WhyBBRv3 (default — flat BBRv2/v3 with
+// inflight_hi headroom, gentle 1.15x/0.90x probing, and 0.5x BDP ProbeRTT),
+// legacy BBRv1 (WHYNET_CC=bbr2), quic-go default Cubic (WHYNET_CC=cubic), or
+// Hysteria2 Brutal (WHYNET_CC=brutal or mbps>0 when not forced to bbr3/bbr2/cubic).
 //
 // Env overrides:
-//   - WHYNET_CC=bbr2|brutal
-//   - WHYNET_BBR_PROFILE=standard|conservative|aggressive
+//   - WHYNET_CC=bbr3|bbr2|cubic|brutal
+//   - WHYNET_BBR_PROFILE=standard|conservative|aggressive (only for WHYNET_CC=bbr2)
 func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1280)
+	const initMSS = congestion.ByteCount(1320)
 	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
-	allowBrutal := mbps > 0 && ccEnv != "bbr2" && (!LowMemory() || ccEnv == "brutal")
+	if ccEnv == "cubic" {
+		// Leave quic-go's built-in Cubic active.
+		return
+	}
+	allowBrutal := mbps > 0 && ccEnv != "bbr3" && ccEnv != "bbr2" && (!LowMemory() || ccEnv == "brutal")
 	if allowBrutal {
 		rate := mbps
 		if LowMemory() && rate > 300 {
@@ -414,28 +419,30 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
 		return
 	}
-	profile := bbr2.ProfileStandard
-	if LowMemory() {
-		// Conservative BBRv2 drains queues to target and detects overshooting,
-		// eliminating NAT VPS bufferbloat & jitter spikes.
-		profile = bbr2.ProfileConservative
+	if ccEnv == "bbr2" || strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE")) != "" && ccEnv != "bbr3" {
+		profile := bbr2.ProfileStandard
+		if LowMemory() {
+			profile = bbr2.ProfileConservative
+		}
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
+		case "conservative":
+			profile = bbr2.ProfileConservative
+		case "standard":
+			profile = bbr2.ProfileStandard
+		case "aggressive":
+			profile = bbr2.ProfileAggressive
+		}
+		qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
+		return
 	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
-	case "conservative":
-		profile = bbr2.ProfileConservative
-	case "standard":
-		profile = bbr2.ProfileStandard
-	case "aggressive":
-		profile = bbr2.ProfileAggressive
-	}
-	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
+	// Default: WhyBBRv3 (QUICHE sampler + 16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT + wireless micro-loss immunity).
+	qconn.SetCongestionControl(whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet))
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:
-// - InitialPacketSize 1280 + 19B StealthPacketConn header = 1299B (safe on 5G/IPv6/464XLAT 1360B MTU)
+// - InitialPacketSize 1320 + 19B StealthPacketConn header = 1339B (<1350B MTU cap for 4G/5G/PPPoE)
 // - MaxIncomingStreams 1024 enables concurrent native QUIC streams (like Hysteria2)
-// - Memory-adaptive receive windows (8-64 MiB normal, 2-16 MiB low-mem) maximize BDP without OOM
-// - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
+// - Memory-adaptive receive windows (8-64 MiB normal, 16-24 MiB on ~1GB VPS, 2-16 MiB low-mem)
 func DefaultQUICConfig() *quic.Config {
 	streamWin := QUICStreamWindow()
 	connWin := QUICConnWindow()
@@ -455,7 +462,7 @@ func DefaultQUICConfig() *quic.Config {
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 45 * time.Second,
 		KeepAlivePeriod:                15 * time.Second,
-		InitialPacketSize:              1280,
+		InitialPacketSize:              1320,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(streamWin),
