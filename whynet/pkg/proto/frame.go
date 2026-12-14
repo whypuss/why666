@@ -62,6 +62,7 @@ type Mode string
 
 const (
 	ModeHybrid Mode = "hybrid"
+	ModeBond   Mode = "bond"
 	ModeRace   Mode = "race"
 	ModeUDP    Mode = "udp"
 	ModeTLS    Mode = "tls"
@@ -71,6 +72,8 @@ func ParseMode(s string) (Mode, error) {
 	switch Mode(s) {
 	case "", ModeHybrid:
 		return ModeHybrid, nil
+	case ModeBond:
+		return ModeBond, nil
 	case ModeRace:
 		return ModeRace, nil
 	case ModeUDP:
@@ -78,7 +81,7 @@ func ParseMode(s string) (Mode, error) {
 	case ModeTLS:
 		return ModeTLS, nil
 	default:
-		return "", fmt.Errorf("invalid whynet mode %q (expected hybrid|race|udp|tls)", s)
+		return "", fmt.Errorf("invalid whynet mode %q (expected hybrid|bond|race|udp|tls)", s)
 	}
 }
 

@@ -636,6 +636,8 @@ func (s *Server) handleVisionTCP(conn net.Conn, br *bufio.Reader, addrPayload []
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		// Bound reverse drain to 2s so *tls.Conn half-close never leaks zombie goroutines/sockets!
+		_ = remote.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	go func() {
 		defer wg.Done()
@@ -643,6 +645,8 @@ func (s *Server) handleVisionTCP(conn net.Conn, br *bufio.Reader, addrPayload []
 		_, _ = io.CopyBuffer(vc, remote, *bp)
 		relayCopyPool.Put(bp)
 		_ = vc.CloseWrite()
+		// Bound reverse drain to 2s so client->server goroutine always exits cleanly!
+		_ = vc.SetReadDeadline(time.Now().Add(2 * time.Second))
 	}()
 	wg.Wait()
 }

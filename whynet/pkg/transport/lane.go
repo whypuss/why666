@@ -439,6 +439,18 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 func DefaultQUICConfig() *quic.Config {
 	streamWin := QUICStreamWindow()
 	connWin := QUICConnWindow()
+	maxStreamWin := streamWin * 4
+	maxConnWin := connWin * 4
+	// On ~1GB VPS (640MiB..2GiB), cap max windows to 16MiB/24MiB (>900Mbps @ 140ms RTT)
+	// so Go heap never balloons to 250MB and triggers GC pauses during speedtests.
+	if total := totalMemoryBytes(); total > 0 && total < 2<<30 {
+		if maxStreamWin > 16<<20 {
+			maxStreamWin = 16 << 20
+		}
+		if maxConnWin > 24<<20 {
+			maxConnWin = 24 << 20
+		}
+	}
 	return &quic.Config{
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 45 * time.Second,
@@ -447,9 +459,9 @@ func DefaultQUICConfig() *quic.Config {
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(streamWin),
-		MaxStreamReceiveWindow:         uint64(streamWin * 4),
+		MaxStreamReceiveWindow:         uint64(maxStreamWin),
 		InitialConnectionReceiveWindow: uint64(connWin),
-		MaxConnectionReceiveWindow:     uint64(connWin * 4),
+		MaxConnectionReceiveWindow:     uint64(maxConnWin),
 		EnableDatagrams:                true,
 	}
 }
