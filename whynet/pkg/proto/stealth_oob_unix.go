@@ -101,7 +101,7 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 	}
 	var oobStack [128]byte
 	gsoSize, newOOB := rewriteGSOSegment(oob, oobStack[:], StealthUDPHeaderSize)
-	if gsoSize > 0 && len(b) > int(gsoSize) {
+	if gsoSize > 0 {
 		// Kernel UDP_SEGMENT GSO burst: wrap each gsoSize 1-RTT segment with its own
 		// 19B stealth header (no tail padding), producing uniform (gsoSize+19) segments
 		// (and final tail <= gsoSize+19) sent in ONE single sendmsg syscall!
@@ -145,7 +145,7 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 		dst = make([]byte, need)
 	}
 	totalLen := o.encodePacket(dst, b, true)
-	_, oobn, err := o.udp.WriteMsgUDP(dst[:totalLen], oob, addr)
+	_, oobn, err := o.udp.WriteMsgUDP(dst[:totalLen], newOOB, addr)
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
 	}
