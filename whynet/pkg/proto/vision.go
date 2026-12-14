@@ -1,0 +1,318 @@
+package proto
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// VisionStopFrames is the number of initial handshake writes shaped with
+	// random padding before switching to 100% raw zero-framing TLS direct splice.
+	VisionStopFrames = 6
+
+	// VisionMaxChunk fits cleanly inside a single 16,384B TLS 1.3 record with padding.
+	VisionMaxChunk = 15800
+
+	// visionRawMarkerPad is the sentinel padLen (with dataLen==0) signaling switch to raw splice.
+	visionRawMarkerPad = 0xFFFF
+)
+
+// VisionConn wraps an authenticated WhyTLS 1-to-1 net.Conn:
+//   - On the client side, the first Write(p) coalesces the TypeVisionOpenTCP header AND
+//     the first shaped payload chunk into ONE single TLS write (0-RTT!).
+//   - The first VisionStopFrames writes on each side carry lightweight random padding
+//     ([2B dataLen][2B padLen][data][pad]) to defeat TLS-in-TLS length fingerprinting.
+//   - Right after frame #VisionStopFrames, it appends the 4-byte [0x00,0x00,0xFF,0xFF]
+//     raw-splice marker and switches to 100% raw unframed net.Conn I/O (zero headers,
+//     zero per-chunk heap allocations, zero ReorderBuffer, full Linux TCP BBR speed!).
+type VisionConn struct {
+	net.Conn
+	r io.Reader // May be a *bufio.Reader preserving already-read pipelined bytes
+
+	// Client-side optional lazy 0-RTT targetAddr open header.
+	targetAddr string
+	openSent   atomic.Bool
+
+	// TX state (protected by writeMu until txRaw becomes true).
+	writeMu    sync.Mutex
+	writesSent int
+	txRaw      atomic.Bool
+
+	// RX state (protected by readMu until rxRaw becomes true).
+	readMu  sync.Mutex
+	rxRaw   atomic.Bool
+	rxRem   int // Remaining unread payload bytes in current shaped chunk
+	rxPad   int // Trailing padding bytes to discard after rxRem hits 0
+	onBytes func(tx, rx uint64)
+}
+
+// NewServerVisionConn wraps an accepted WhyTLS connection after TypeVisionOpenTCP has been read.
+func NewServerVisionConn(conn net.Conn, r io.Reader) *VisionConn {
+	if r == nil {
+		r = conn
+	}
+	vc := &VisionConn{Conn: conn, r: r}
+	vc.openSent.Store(true)
+	return vc
+}
+
+// NewClientVisionConn wraps a pre-warmed WhyTLS connection for a 0-RTT direct stream to targetAddr.
+func NewClientVisionConn(conn net.Conn, r io.Reader, targetAddr string, onBytes func(tx, rx uint64)) *VisionConn {
+	if r == nil {
+		r = conn
+	}
+	return &VisionConn{
+		Conn:       conn,
+		r:          r,
+		targetAddr: targetAddr,
+		onBytes:    onBytes,
+	}
+}
+
+// NeedHandshake reports whether the 0-RTT TypeVisionOpenTCP header has not yet been written.
+func (v *VisionConn) NeedHandshake() bool {
+	return !v.openSent.Load()
+}
+
+func encodeVisionOpenFrame(targetAddr string) ([]byte, error) {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	padLen := 32 + RandIntn(97)
+	padded := WrapPaddedPayload(enc, padLen)
+	buf := make([]byte, HeaderSize+len(padded))
+	buf[0] = Version2
+	buf[1] = TypeVisionOpenTCP
+	buf[2] = FlagHighPrio | FlagPadded
+	// StreamID=0, Seq=0
+	binary.BigEndian.PutUint32(buf[11:15], uint32(len(padded)))
+	copy(buf[HeaderSize:], padded)
+	return buf, nil
+}
+
+func (v *VisionConn) ensureOpenSent() error {
+	if v.openSent.Load() {
+		return nil
+	}
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	if v.openSent.Load() {
+		return nil
+	}
+	hdr, err := encodeVisionOpenFrame(v.targetAddr)
+	if err != nil {
+		return err
+	}
+	if _, err := v.Conn.Write(hdr); err != nil {
+		return err
+	}
+	v.openSent.Store(true)
+	return nil
+}
+
+func (v *VisionConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// Fast path: already in 100% raw zero-framing direct splice mode!
+	if v.txRaw.Load() {
+		n, err := v.Conn.Write(p)
+		if n > 0 && v.onBytes != nil {
+			v.onBytes(uint64(n), 0)
+		}
+		return n, err
+	}
+
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	if v.txRaw.Load() {
+		n, err := v.Conn.Write(p)
+		if n > 0 && v.onBytes != nil {
+			v.onBytes(uint64(n), 0)
+		}
+		return n, err
+	}
+
+	var openPrefix []byte
+	if !v.openSent.Load() {
+		var err error
+		openPrefix, err = encodeVisionOpenFrame(v.targetAddr)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	totalWritten := 0
+	for len(p) > 0 && !v.txRaw.Load() {
+		n := len(p)
+		if n > VisionMaxChunk {
+			n = VisionMaxChunk
+		}
+		padLen := 0
+		if n >= 32 && n <= 6144 {
+			padLen = 32 + RandIntn(193)
+		}
+		v.writesSent++
+		switchToRaw := v.writesSent >= VisionStopFrames
+		markerLen := 0
+		if switchToRaw {
+			markerLen = 4
+		}
+
+		frameLen := len(openPrefix) + 4 + n + padLen + markerLen
+		buf := make([]byte, frameLen)
+		off := 0
+		if len(openPrefix) > 0 {
+			copy(buf[off:], openPrefix)
+			off += len(openPrefix)
+			openPrefix = nil
+		}
+		binary.BigEndian.PutUint16(buf[off:off+2], uint16(n))
+		binary.BigEndian.PutUint16(buf[off+2:off+4], uint16(padLen))
+		off += 4
+		copy(buf[off:off+n], p[:n])
+		off += n
+		if padLen > 0 {
+			_, _ = rand.Read(buf[off : off+padLen])
+			off += padLen
+		}
+		if switchToRaw {
+			buf[off] = 0
+			buf[off+1] = 0
+			buf[off+2] = 0xFF
+			buf[off+3] = 0xFF
+		}
+
+		if _, err := v.Conn.Write(buf); err != nil {
+			return totalWritten, err
+		}
+		v.openSent.Store(true)
+		if switchToRaw {
+			v.txRaw.Store(true)
+		}
+		totalWritten += n
+		p = p[n:]
+	}
+
+	if len(p) > 0 {
+		n, err := v.Conn.Write(p)
+		totalWritten += n
+		if totalWritten > 0 && v.onBytes != nil {
+			v.onBytes(uint64(totalWritten), 0)
+		}
+		return totalWritten, err
+	}
+	if totalWritten > 0 && v.onBytes != nil {
+		v.onBytes(uint64(totalWritten), 0)
+	}
+	return totalWritten, nil
+}
+
+func (v *VisionConn) Read(p []byte) (int, error) {
+	// Fast path: already in 100% raw zero-framing direct splice mode!
+	if v.rxRaw.Load() {
+		n, err := v.r.Read(p)
+		if n > 0 && v.onBytes != nil {
+			v.onBytes(0, uint64(n))
+		}
+		return n, err
+	}
+
+	// Ensure 0-RTT open header is flushed if caller is a server-speaks-first protocol.
+	if !v.openSent.Load() {
+		if err := v.ensureOpenSent(); err != nil {
+			return 0, err
+		}
+	}
+
+	v.readMu.Lock()
+	defer v.readMu.Unlock()
+
+	for {
+		if v.rxRaw.Load() {
+			n, err := v.r.Read(p)
+			if n > 0 && v.onBytes != nil {
+				v.onBytes(0, uint64(n))
+			}
+			return n, err
+		}
+		if v.rxRem > 0 {
+			lim := len(p)
+			if lim > v.rxRem {
+				lim = v.rxRem
+			}
+			n, err := v.r.Read(p[:lim])
+			v.rxRem -= n
+			if v.rxRem == 0 && v.rxPad > 0 {
+				var discard [512]byte
+				for v.rxPad > 0 {
+					d := v.rxPad
+					if d > len(discard) {
+						d = len(discard)
+					}
+					if _, derr := io.ReadFull(v.r, discard[:d]); derr != nil {
+						if n > 0 {
+							return n, nil
+						}
+						return 0, derr
+					}
+					v.rxPad -= d
+				}
+			}
+			if n > 0 && v.onBytes != nil {
+				v.onBytes(0, uint64(n))
+			}
+			return n, err
+		}
+
+		var hdr [4]byte
+		if _, err := io.ReadFull(v.r, hdr[:]); err != nil {
+			return 0, err
+		}
+		dataLen := int(binary.BigEndian.Uint16(hdr[0:2]))
+		padLen := int(binary.BigEndian.Uint16(hdr[2:4]))
+		if dataLen == 0 && padLen == visionRawMarkerPad {
+			v.rxRaw.Store(true)
+			continue
+		}
+		if dataLen == 0 {
+			if padLen > 4096 {
+				return 0, errors.New("whytls vision invalid pad length")
+			}
+			if padLen > 0 {
+				var discard [512]byte
+				rem := padLen
+				for rem > 0 {
+					d := rem
+					if d > len(discard) {
+						d = len(discard)
+					}
+					if _, err := io.ReadFull(v.r, discard[:d]); err != nil {
+						return 0, err
+					}
+					rem -= d
+				}
+			}
+			continue
+		}
+		if padLen > 4096 {
+			return 0, fmt.Errorf("whytls vision invalid chunk pad: %d", padLen)
+		}
+		v.rxRem = dataLen
+		v.rxPad = padLen
+	}
+}
+
+func (v *VisionConn) CloseWrite() error {
+	if cw, ok := v.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}

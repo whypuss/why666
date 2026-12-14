@@ -37,8 +37,9 @@ const (
 	TypeRst      byte = 0x07
 	TypePing     byte = 0x08
 	TypePong     byte = 0x09
-	TypeUDPData  byte = 0x0A
-	TypePad      byte = 0x0B // Decoy chaff/padding frame (discarded by receiver)
+	TypeUDPData       byte = 0x0A
+	TypePad           byte = 0x0B // Decoy chaff/padding frame (discarded by receiver)
+	TypeVisionOpenTCP byte = 0x12 // WhyTLS-Vision 0-RTT direct 1-to-1 stream (6 shaped chunks -> raw splice)
 )
 
 // Frame flags.

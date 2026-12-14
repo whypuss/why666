@@ -543,15 +543,27 @@ func (s *Server) spliceToMasquerade(clientConn net.Conn, initialBytes []byte, ta
 	wg.Wait()
 }
 
-// handleWhyTLS handles an authenticated WhyTLS TLS 1.3 connection using a zero-extra-RTT
-// pipelined binary TypeHello frame (no HTTP POST/200 OK round-trip!) and attaches it to
-// the session's dynamic 1..4 parallel WhyTLS connection pool.
+// handleWhyTLS handles an authenticated WhyTLS TLS 1.3 connection:
+//   - TypeVisionOpenTCP (v3.2+): 0-RTT direct 1-to-1 WhyTLS-Vision stream (6 shaped
+//     handshake writes -> 100% raw zero-framing 64 KiB io.CopyBuffer direct splice!).
+//   - TypeHello (legacy/mux): pipelined binary Hello attaching to the parallel WhyTLS pool.
 func (s *Server) handleWhyTLS(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 128*1024)
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	// Client already passed the Ghost Gate (32B anti-replay SessionID HMAC), so
+	// allow up to 75s for pre-warmed idle WhyTLS-Vision connections awaiting first stream.
+	_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 	f, err := proto.ReadFrame(br)
 	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil || f.Type != proto.TypeHello {
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	if f.Type == proto.TypeVisionOpenTCP {
+		s.handleVisionTCP(conn, br, f.Payload)
+		return
+	}
+	if f.Type != proto.TypeHello {
 		_ = conn.Close()
 		return
 	}
@@ -583,6 +595,56 @@ func (s *Server) handleWhyTLS(conn net.Conn) {
 	ss := s.getOrCreateSession(hello.SessionID, hello.Mode, hello.DownMbps)
 	lane := transport.NewLane(transport.LaneTLS, &bufferedConn{Conn: conn, br: br}, nil)
 	ss.sess.AttachLane(lane)
+}
+
+// handleVisionTCP relays a 0-RTT 1-to-1 WhyTLS-Vision stream (6 shaped handshake chunks
+// followed by 100% raw zero-framing 64 KiB io.CopyBuffer direct splice over TLS 1.3).
+func (s *Server) handleVisionTCP(conn net.Conn, br *bufio.Reader, addrPayload []byte) {
+	defer conn.Close()
+
+	targetAddr, _, err := proto.DecodeAddr(addrPayload)
+	if err != nil {
+		return
+	}
+	vc := proto.NewServerVisionConn(conn, br)
+
+	if s.streamHandler != nil {
+		s.streamHandler(s.ctx, vc, targetAddr)
+		return
+	}
+
+	var remote net.Conn
+	if s.dialTCPFn != nil {
+		dctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		remote, err = s.dialTCPFn(dctx, targetAddr)
+		cancel()
+	} else {
+		remote, err = net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	}
+	if err != nil {
+		return
+	}
+	defer remote.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		bp := relayCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(remote, vc, *bp)
+		relayCopyPool.Put(bp)
+		if tc, ok := remote.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		bp := relayCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(vc, remote, *bp)
+		relayCopyPool.Put(bp)
+		_ = vc.CloseWrite()
+	}()
+	wg.Wait()
 }
 
 func (s *Server) verifyHello(hello proto.HelloPayload, now time.Time) bool {
