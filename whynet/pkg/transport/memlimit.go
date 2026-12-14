@@ -138,3 +138,22 @@ func PacerBurstBytes(bytesPerSec float64) float64 {
 	}
 	return burst
 }
+
+// RecommendedMemoryLimit returns a soft Go heap limit (for debug.SetMemoryLimit)
+// on Linux hosts with <= 2 GiB RAM so sustained speed tests never push a 1GB VPS
+// into swap or OOM-kill a 256-512MB NAT box. Returns 0 on large hosts (>=2 GiB).
+func RecommendedMemoryLimit() int64 {
+	total := totalMemoryBytes()
+	if total == 0 || total >= 2<<30 {
+		return 0
+	}
+	// Reserve ~70% of host RAM for OS + kernel buffers + other daemons.
+	limit := int64(total * 30 / 100)
+	if limit < 64<<20 {
+		limit = 64 << 20
+	}
+	if limit > 256<<20 {
+		limit = 256 << 20
+	}
+	return limit
+}

@@ -12,20 +12,27 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/whypuss/why666/whynet/pkg/client"
 	"github.com/whypuss/why666/whynet/pkg/proto"
 	"github.com/whypuss/why666/whynet/pkg/server"
+	"github.com/whypuss/why666/whynet/pkg/transport"
 )
 
 var (
-	Version   = "v2.2.6"
+	Version   = "v2.2.7"
 	GitCommit = "dev"
 )
 
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		if limit := transport.RecommendedMemoryLimit(); limit > 0 {
+			debug.SetMemoryLimit(limit)
+		}
+	}
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)

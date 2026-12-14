@@ -399,7 +399,7 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1320)
+	const initMSS = congestion.ByteCount(1280)
 	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
 	allowBrutal := mbps > 0 && ccEnv != "bbr2" && (!LowMemory() || ccEnv == "brutal")
 	if allowBrutal {
@@ -432,7 +432,7 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:
-// - InitialPacketSize 1320 + 19B StealthPacketConn header = 1339B (<1350B MTU cap for 4G/5G/PPPoE)
+// - InitialPacketSize 1280 + 19B StealthPacketConn header = 1299B (safe on 5G/IPv6/464XLAT 1360B MTU)
 // - MaxIncomingStreams 1024 enables concurrent native QUIC streams (like Hysteria2)
 // - Memory-adaptive receive windows (8-64 MiB normal, 2-16 MiB low-mem) maximize BDP without OOM
 // - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
@@ -443,7 +443,7 @@ func DefaultQUICConfig() *quic.Config {
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1320,
+		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(streamWin),
