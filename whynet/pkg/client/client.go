@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,11 +29,22 @@ var clientCopyPool = sync.Pool{
 	},
 }
 
-// Client maintains a hybrid TLS + QUIC/UDP session to a WhyNet server and exposes
-// local SOCKS5 (TCP + UDP Associate) and HTTP/HTTPS proxies.
+// DialTCPFunc optionally overrides how the client dials its outer TCP socket to the WhyNet server
+// (e.g. Android VpnService.protect(fd), iOS NEPacketTunnelProvider, sing-box detour, or mihomo proxy chain).
+type DialTCPFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// ListenUDPFunc optionally overrides how the client opens its outer UDP PacketConn to the WhyNet server
+// (returning the raw PacketConn and resolved remote net.Addr).
+type ListenUDPFunc func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
+
+// Client maintains a hybrid WhyTLS + WhyUDP session to a WhyNet server and exposes
+// both direct Go net.Conn / net.PacketConn dialers and local SOCKS5 / HTTP proxies.
 type Client struct {
 	cfg    *proto.ClientConfig
 	logger *log.Logger
+
+	dialTCPFn   DialTCPFunc
+	listenUDPFn ListenUDPFunc
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -44,6 +56,7 @@ type Client struct {
 
 	udpMu       sync.RWMutex
 	udpAssocs   map[uint32]*clientUDPAssoc
+	pktConns    map[uint32]*virtualPacketConn
 	nextAssocID atomic.Uint32
 
 	redialTLSCh chan struct{}
@@ -78,6 +91,7 @@ func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
 		ctx:         ctx,
 		cancel:      cancel,
 		udpAssocs:   make(map[uint32]*clientUDPAssoc),
+		pktConns:    make(map[uint32]*virtualPacketConn),
 		redialTLSCh: make(chan struct{}, 1),
 		redialUDPCh: make(chan struct{}, 1),
 	}
@@ -94,6 +108,38 @@ func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
 	)
 	c.session.SetPadProfile(proto.NewWhyTLSPadProfile(cfg.Token, sessID))
 	return c, nil
+}
+
+// SetDialTCP installs a custom underlying TCP socket dialer (e.g. VpnService.protect or proxy chain).
+func (c *Client) SetDialTCP(fn DialTCPFunc) {
+	c.dialTCPFn = fn
+}
+
+// SetListenUDP installs a custom underlying UDP PacketConn factory (e.g. VpnService.protect or proxy chain).
+func (c *Client) SetListenUDP(fn ListenUDPFunc) {
+	c.listenUDPFn = fn
+}
+
+// DialTCP opens a proxied TCP stream (implementing net.Conn) over WhyUDP Native Multi-Stream or WhyTLS 1-to-1 Pool.
+func (c *Client) DialTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
+	c.MaybeScaleWhyTLSPool()
+	return c.session.OpenTCPConn(ctx, targetAddr)
+}
+
+// ListenPacket creates an in-process full-cone UDP relay net.PacketConn over WhyNet
+// (ready for direct integration into sing-box Outbound.ListenPacket or mihomo PacketConn).
+func (c *Client) ListenPacket() net.PacketConn {
+	assocID := c.nextAssocID.Add(1)
+	pc := &virtualPacketConn{
+		id:     assocID,
+		client: c,
+		rxCh:   make(chan udpRelayMsg, 128),
+		done:   make(chan struct{}),
+	}
+	c.udpMu.Lock()
+	c.pktConns[assocID] = pc
+	c.udpMu.Unlock()
+	return pc
 }
 
 // Session returns the underlying multi-path transport session (for stats & direct tests).
@@ -161,8 +207,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if wantTLS {
 		expected++
 		go func() {
-			// Derive from c.ctx (not ephemeral caller ctx) so returning early on the faster lane
-			// never cancels the slower standby lane's handshake!
+			// Derive from c.ctx (not ephemeral caller ctx) so early return never kills the standby dial!
 			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
 			defer cancel()
 			err := c.dialAndAttachTLS(dctx)
@@ -182,10 +227,10 @@ func (c *Client) Connect(ctx context.Context) error {
 	var tlsErr, udpErr error
 	received := 0
 
-	// Happy Eyeballs with WhyUDP preference:
+	// Happy Eyeballs with 150ms WhyUDP preference:
 	// - If WhyUDP finishes first, return IMMEDIATELY (WhyTLS finishes silently in background).
-	// - If WhyTLS finishes first in hybrid/udp mode, wait up to 150ms for WhyUDP so the very
-	//   first streams / speed tests land directly on WhyUDP instead of single-lane WhyTLS.
+	// - If WhyTLS finishes first in hybrid/udp mode, wait up to 150ms for WhyUDP so initial
+	//   speed-test flows land directly on WhyUDP instead of single-lane WhyTLS.
 	var udpGrace <-chan time.Time
 	var udpGraceTimer *time.Timer
 	defer func() {
@@ -207,7 +252,6 @@ func (c *Client) Connect(ctx context.Context) error {
 				if r.kind == transport.LaneUDP || !wantUDP || received >= expected {
 					goto connected
 				}
-				// WhyTLS connected first while WhyUDP is still handshaking: brief 150ms grace.
 				if udpGraceTimer == nil {
 					udpGraceTimer = time.NewTimer(150 * time.Millisecond)
 					udpGrace = udpGraceTimer.C
@@ -310,8 +354,14 @@ func (b *bufferedTLSConn) Read(p []byte) (int, error) {
 }
 
 func (c *Client) dialAndAttachTLS(ctx context.Context) error {
-	rawDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}
-	rawConn, err := rawDialer.DialContext(ctx, "tcp", c.cfg.Server)
+	var rawConn net.Conn
+	var err error
+	if c.dialTCPFn != nil {
+		rawConn, err = c.dialTCPFn(ctx, "tcp", c.cfg.Server)
+	} else {
+		rawDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}
+		rawConn, err = rawDialer.DialContext(ctx, "tcp", c.cfg.Server)
+	}
 	if err != nil {
 		return err
 	}
@@ -354,38 +404,53 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 }
 
 func (c *Client) dialAndAttachUDP(ctx context.Context) error {
-	raddr, err := net.ResolveUDPAddr("udp", c.cfg.EffectiveUDPServer())
-	if err != nil {
-		return err
-	}
-	network := "udp4"
-	if raddr.IP != nil && raddr.IP.To4() == nil {
-		network = "udp6"
-	}
-	rawUDP, err := net.ListenUDP(network, nil)
-	if err != nil {
-		rawUDP, err = net.ListenUDP("udp", nil)
+	var basePC net.PacketConn
+	var raddr net.Addr
+	var err error
+	if c.listenUDPFn != nil {
+		basePC, raddr, err = c.listenUDPFn(ctx, c.cfg.EffectiveUDPServer())
 		if err != nil {
 			return err
 		}
+	} else {
+		udpAddr, rerr := net.ResolveUDPAddr("udp", c.cfg.EffectiveUDPServer())
+		if rerr != nil {
+			return rerr
+		}
+		network := "udp4"
+		if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
+			network = "udp6"
+		}
+		rawUDP, lerr := net.ListenUDP(network, nil)
+		if lerr != nil {
+			rawUDP, lerr = net.ListenUDP("udp", nil)
+			if lerr != nil {
+				return lerr
+			}
+		}
+		_ = rawUDP.SetReadBuffer(transport.SockBufBytes())
+		_ = rawUDP.SetWriteBuffer(transport.SockBufBytes())
+		basePC = rawUDP
+		raddr = udpAddr
 	}
-	_ = rawUDP.SetReadBuffer(7 * 1024 * 1024)
-	_ = rawUDP.SetWriteBuffer(7 * 1024 * 1024)
 
-	stealthPC := proto.NewStealthPacketConn(rawUDP, c.cfg.Token, false)
-	tlsConf := proto.BuildClientTLSConfig(c.cfg.SNI, c.cfg.Insecure, c.cfg.PinSHA256, []string{"h3"})
+	stealthPC := proto.NewStealthPacketConn(basePC, c.cfg.Token, false)
+	quicSNI := c.cfg.SNI
+	if quicSNI == "" {
+		quicSNI = "localhost"
+	}
+	tlsConf := proto.BuildClientTLSConfig(quicSNI, c.cfg.Insecure || c.cfg.SNI == "", c.cfg.PinSHA256, []string{"h3"})
 	qconn, err := quic.Dial(ctx, stealthPC, raddr, tlsConf, transport.DefaultQUICConfig())
 	if err != nil {
-		_ = rawUDP.Close()
+		_ = basePC.Close()
 		return err
 	}
-	// Apply Aggressive BBRv2 (default) or Hysteria2 Brutal (when UpMbps > 0)!
 	transport.ApplyWhyUDPCongestion(qconn, c.cfg.UpMbps)
 
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
-		_ = rawUDP.Close()
+		_ = basePC.Close()
 		return err
 	}
 
@@ -409,19 +474,19 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
-		_ = rawUDP.Close()
+		_ = basePC.Close()
 		return err
 	}
 	ack, err := proto.ReadFrame(stream)
 	_ = stream.SetDeadline(time.Time{})
 	if err != nil || ack.Type != proto.TypeHelloAck {
 		_ = qconn.CloseWithError(0, "")
-		_ = rawUDP.Close()
+		_ = basePC.Close()
 		return errors.New("quic hello authentication rejected")
 	}
 
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
-	lane.SetPacketConn(rawUDP)
+	lane.SetPacketConn(basePC)
 	c.session.AttachLane(lane)
 	return nil
 }
@@ -475,6 +540,10 @@ func (c *Client) Close() error {
 	for id, a := range c.udpAssocs {
 		_ = a.conn.Close()
 		delete(c.udpAssocs, id)
+	}
+	for id, pc := range c.pktConns {
+		pc.closeInternal()
+		delete(c.pktConns, id)
 	}
 	c.udpMu.Unlock()
 	return c.session.Close()
@@ -539,16 +608,12 @@ func (c *Client) handleSocks5(conn net.Conn) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			bp := clientCopyPool.Get().(*[]byte)
-			_, _ = io.CopyBuffer(st, conn, *bp)
-			clientCopyPool.Put(bp)
+			_, _ = io.Copy(st, conn)
 			_ = st.CloseWrite()
 		}()
 		go func() {
 			defer wg.Done()
-			bp := clientCopyPool.Get().(*[]byte)
-			_, _ = io.CopyBuffer(conn, st, *bp)
-			clientCopyPool.Put(bp)
+			_, _ = io.Copy(conn, st)
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
@@ -626,8 +691,13 @@ func (c *Client) handleSocks5UDP(tcpConn net.Conn) {
 
 func (c *Client) handleServerUDP(assocID uint32, srcAddr string, payload []byte) {
 	c.udpMu.RLock()
+	vpc := c.pktConns[assocID]
 	assoc := c.udpAssocs[assocID]
 	c.udpMu.RUnlock()
+	if vpc != nil {
+		vpc.enqueue(srcAddr, payload)
+		return
+	}
 	if assoc == nil {
 		return
 	}
@@ -733,19 +803,111 @@ func (c *Client) handleHTTP(conn net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		bp := clientCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(st, br, *bp)
-		clientCopyPool.Put(bp)
+		_, _ = io.Copy(st, br)
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		bp := clientCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(conn, st, *bp)
-		clientCopyPool.Put(bp)
+		_, _ = io.Copy(conn, st)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	wg.Wait()
+}
+
+// --- In-Process Full-Cone UDP PacketConn (for sing-box / mihomo / core embedding) ---
+
+type udpRelayMsg struct {
+	addr string
+	data []byte
+}
+
+type virtualPacketConn struct {
+	id        uint32
+	client    *Client
+	rxCh      chan udpRelayMsg
+	done      chan struct{}
+	closeOnce sync.Once
+	readDL    atomic.Int64
+}
+
+var _ net.PacketConn = (*virtualPacketConn)(nil)
+
+func (v *virtualPacketConn) enqueue(addr string, data []byte) {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	select {
+	case v.rxCh <- udpRelayMsg{addr: addr, data: cp}:
+	default:
+	}
+}
+
+func (v *virtualPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	var timer *time.Timer
+	var dlCh <-chan time.Time
+	if dl := v.readDL.Load(); dl > 0 {
+		wait := time.Until(time.Unix(0, dl))
+		if wait <= 0 {
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		dlCh = timer.C
+	}
+	select {
+	case m := <-v.rxCh:
+		n := copy(p, m.data)
+		ua, err := net.ResolveUDPAddr("udp", m.addr)
+		if err != nil {
+			return n, &net.UDPAddr{}, nil
+		}
+		return n, ua, nil
+	case <-dlCh:
+		return 0, nil, os.ErrDeadlineExceeded
+	case <-v.done:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (v *virtualPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if err := v.client.session.SendUDP(v.client.ctx, v.id, addr.String(), p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (v *virtualPacketConn) closeInternal() {
+	v.closeOnce.Do(func() {
+		close(v.done)
+	})
+}
+
+func (v *virtualPacketConn) Close() error {
+	v.closeInternal()
+	v.client.udpMu.Lock()
+	delete(v.client.pktConns, v.id)
+	v.client.udpMu.Unlock()
+	return nil
+}
+
+func (v *virtualPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func (v *virtualPacketConn) SetDeadline(t time.Time) error {
+	return v.SetReadDeadline(t)
+}
+
+func (v *virtualPacketConn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		v.readDL.Store(0)
+	} else {
+		v.readDL.Store(t.UnixNano())
+	}
+	return nil
+}
+
+func (v *virtualPacketConn) SetWriteDeadline(_ time.Time) error {
+	return nil
 }

@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -215,9 +217,6 @@ func (l *Lane) WriteFrame(f *proto.Frame) error {
 	} else {
 		err = proto.WriteFrame(l.rwc, f)
 	}
-	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Time{})
-	}
 	l.writeMu.Unlock()
 
 	if err != nil {
@@ -389,41 +388,68 @@ func (l *Lane) Stats() LaneStats {
 }
 
 // ApplyWhyUDPCongestion replaces quic-go's timid default Cubic/Reno congestion control
-// with Aggressive BBRv2 (default, zero-config high-BDP cross-border turbo) or
-// Hysteria2-grade Brutal congestion control when an explicit Mbps target is configured.
+// with BBRv2 (default: ProfileStandard on normal hosts, ProfileConservative on <1GB
+// low-memory NAT VPS for minimal jitter & bufferbloat) or Hysteria2 Brutal when
+// explicitly requested (or when mbps > 0 on normal-memory hosts unless WHYNET_CC=bbr2).
+//
+// Env overrides:
+//   - WHYNET_CC=bbr2|brutal
+//   - WHYNET_BBR_PROFILE=standard|conservative|aggressive
 func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1280)
-	if mbps > 0 {
-		bps := uint64(mbps) * 125_000 // Mbps -> bytes/sec
+	const initMSS = congestion.ByteCount(1320)
+	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
+	allowBrutal := mbps > 0 && ccEnv != "bbr2" && (!LowMemory() || ccEnv == "brutal")
+	if allowBrutal {
+		rate := mbps
+		if LowMemory() && rate > 300 {
+			rate = 300
+		}
+		bps := uint64(rate) * 125_000 // Mbps -> bytes/sec
 		if bps < 65536 {
 			bps = 65536
 		}
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
 		return
 	}
-	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, bbr2.ProfileAggressive))
+	profile := bbr2.ProfileStandard
+	if LowMemory() {
+		// Conservative BBRv2 drains queues to target and detects overshooting,
+		// eliminating NAT VPS bufferbloat & jitter spikes.
+		profile = bbr2.ProfileConservative
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
+	case "conservative":
+		profile = bbr2.ProfileConservative
+	case "standard":
+		profile = bbr2.ProfileStandard
+	case "aggressive":
+		profile = bbr2.ProfileAggressive
+	}
+	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 }
 
-// DefaultQUICConfig returns a high-throughput, stealth-tuned WhyUDP QUIC configuration:
-// - InitialPacketSize 1200 fits cleanly inside 1500 MTU with our 19-byte StealthPacketConn wrapper
-// - MaxIncomingStreams 4096 enables massive concurrent native QUIC streams (like Hysteria2)
-// - Large receive windows (8-64 MiB) maximize international high-BDP throughput
+// DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:
+// - InitialPacketSize 1320 + 19B StealthPacketConn header = 1339B (<1350B MTU cap for 4G/5G/PPPoE)
+// - MaxIncomingStreams 1024 enables concurrent native QUIC streams (like Hysteria2)
+// - Memory-adaptive receive windows (8-64 MiB normal, 2-16 MiB low-mem) maximize BDP without OOM
 // - KeepAlivePeriod disabled so jittered application probes avoid periodic QUIC PING signatures
 func DefaultQUICConfig() *quic.Config {
+	streamWin := QUICStreamWindow()
+	connWin := QUICConnWindow()
 	return &quic.Config{
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1280,
+		InitialPacketSize:              1320,
 		DisablePathMTUDiscovery:        true,
-		MaxIncomingStreams:             4096,
-		InitialStreamReceiveWindow:     8 * 1024 * 1024,  // 8 MiB
-		MaxStreamReceiveWindow:         32 * 1024 * 1024, // 32 MiB
-		InitialConnectionReceiveWindow: 16 * 1024 * 1024, // 16 MiB
-		MaxConnectionReceiveWindow:     64 * 1024 * 1024, // 64 MiB
+		MaxIncomingStreams:             1024,
+		InitialStreamReceiveWindow:     uint64(streamWin),
+		MaxStreamReceiveWindow:         uint64(streamWin * 4),
+		InitialConnectionReceiveWindow: uint64(connWin),
+		MaxConnectionReceiveWindow:     uint64(connWin * 4),
 		EnableDatagrams:                true,
 	}
 }

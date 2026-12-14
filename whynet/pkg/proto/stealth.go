@@ -371,7 +371,7 @@ func NewWhyTLSPadProfile(token string, sessionID [SessionIDSize]byte) WhyTLSPadP
 
 var udpBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 65536)
+		b := make([]byte, 4096)
 		return &b
 	},
 }
@@ -489,8 +489,14 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	totalLen := StealthUDPHeaderSize + len(p) + padLen
-	bufPtr := udpBufPool.Get().(*[]byte)
-	out := (*bufPtr)[:totalLen]
+	var bufPtr *[]byte
+	var out []byte
+	if totalLen <= 4096 {
+		bufPtr = udpBufPool.Get().(*[]byte)
+		out = (*bufPtr)[:totalLen]
+	} else {
+		out = make([]byte, totalLen)
+	}
 
 	// Byte 0: QUIC 1-RTT Short Header lookalike (01xxxxxx, Fixed Bit = 1).
 	hdrByte := byte(0x40 | (salt[0] & 0x3F))
@@ -553,7 +559,9 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	copy(out[9:17], tag[:])
 
 	_, err := s.PacketConn.WriteTo(out, addr)
-	udpBufPool.Put(bufPtr)
+	if bufPtr != nil {
+		udpBufPool.Put(bufPtr)
+	}
 	if err != nil {
 		return 0, err
 	}

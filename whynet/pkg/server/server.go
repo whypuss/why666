@@ -34,11 +34,21 @@ var relayCopyPool = sync.Pool{
 //     per-session padding curves, and 1..4 parallel TLS connection pooling.
 //   - WhyUDP (QUIC): Authenticated QUIC-1RTT StealthPacketConn wrapper. Unauthorized
 //     or replayed UDP/QUIC probes are 100% silently dropped before reaching quic-go.
+// TCPStreamHandler allows an embedding core (e.g. sing-box inbound or mihomo listener)
+// to take over accepted inbound TCP streams and route them through its own rule engine.
+type TCPStreamHandler func(ctx context.Context, stream net.Conn, targetAddr string)
+
+// OutboundDialTCPFunc optionally overrides how the standalone server dials target TCP hosts.
+type OutboundDialTCPFunc func(ctx context.Context, addr string) (net.Conn, error)
+
 type Server struct {
 	cfg     *proto.ServerConfig
 	tlsCert tls.Certificate
 	pinHex  string
 	logger  *log.Logger
+
+	streamHandler TCPStreamHandler
+	dialTCPFn     OutboundDialTCPFunc
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -63,6 +73,36 @@ type serverSession struct {
 	udpMu     sync.Mutex
 	udpConns  map[uint32]*net.UDPConn
 	lastEmpty time.Time
+
+	// addrCache avoids a per-datagram net.ResolveUDPAddr call (which can trigger
+	// a DNS lookup for every single relayed packet) on the UDP hot path.
+	addrMu    sync.RWMutex
+	addrCache map[string]*net.UDPAddr
+}
+
+// resolveUDPAddr returns a cached *net.UDPAddr for targetAddr, resolving at most
+// once per unique destination. Fast-paths literal ip:port without any allocation
+// beyond the map lookup.
+func (ss *serverSession) resolveUDPAddr(targetAddr string) *net.UDPAddr {
+	ss.addrMu.RLock()
+	if addr, ok := ss.addrCache[targetAddr]; ok {
+		ss.addrMu.RUnlock()
+		return addr
+	}
+	ss.addrMu.RUnlock()
+
+	addr, err := net.ResolveUDPAddr("udp", targetAddr)
+	if err != nil {
+		return nil
+	}
+
+	ss.addrMu.Lock()
+	if ss.addrCache == nil || len(ss.addrCache) > 4096 {
+		ss.addrCache = make(map[string]*net.UDPAddr, 64)
+	}
+	ss.addrCache[targetAddr] = addr
+	ss.addrMu.Unlock()
+	return addr
 }
 
 func (ss *serverSession) closeAllUDP() {
@@ -117,6 +157,18 @@ func New(cfg *proto.ServerConfig, logger *log.Logger) (*Server, error) {
 		ghostSem:  make(chan struct{}, 128),
 		sessions:  make(map[[proto.SessionIDSize]byte]*serverSession),
 	}, nil
+}
+
+// SetTCPStreamHandler installs a custom handler for decoded inbound TCP streams
+// (useful when embedding WhyNet as an inbound inside sing-box, mihomo, or Xray).
+// The handler receives an already-acknowledged net.Conn and is responsible for closing it.
+func (s *Server) SetTCPStreamHandler(fn TCPStreamHandler) {
+	s.streamHandler = fn
+}
+
+// SetDialTCP overrides how the server dials outbound TCP destinations when using the default relay handler.
+func (s *Server) SetDialTCP(fn OutboundDialTCPFunc) {
+	s.dialTCPFn = fn
 }
 
 // PinSHA256 returns the lowercase hex SHA-256 certificate pin of this server.
@@ -205,8 +257,8 @@ func (s *Server) Start() error {
 		}
 		if err == nil {
 			if uc, ok := rawPC.(*net.UDPConn); ok {
-				_ = uc.SetReadBuffer(7 * 1024 * 1024)
-				_ = uc.SetWriteBuffer(7 * 1024 * 1024)
+				_ = uc.SetReadBuffer(transport.SockBufBytes())
+				_ = uc.SetWriteBuffer(transport.SockBufBytes())
 			}
 			stealthPC := proto.NewStealthPacketConn(rawPC, s.cfg.Token, true)
 			qln, qerr := quic.Listen(stealthPC, qTLS, transport.DefaultQUICConfig())
@@ -305,7 +357,8 @@ func (s *Server) getOrCreateSession(id [proto.SessionIDSize]byte, mode proto.Mod
 	}
 
 	ss := &serverSession{
-		udpConns: make(map[uint32]*net.UDPConn),
+		udpConns:  make(map[uint32]*net.UDPConn),
+		addrCache: make(map[string]*net.UDPAddr, 64),
 	}
 	ss.sess = transport.NewSession(
 		s.ctx,
@@ -602,8 +655,6 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		return
 	}
 
-	// Upgrade QUIC connection congestion controller to Aggressive BBRv2 (default)
-	// or Hysteria2 Brutal when an explicit Mbps target is set!
 	paceMbps := s.cfg.UpMbps
 	if hello.DownMbps > 0 && (paceMbps == 0 || hello.DownMbps < paceMbps) {
 		paceMbps = hello.DownMbps
@@ -614,7 +665,6 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
 	ss.sess.AttachLane(lane)
 
-	// Accept unlimited dedicated native QUIC streams (zero single-stream HoL, Hy2-class speed).
 	go s.acceptNativeQUICStreams(qconn, lane)
 }
 
@@ -641,7 +691,23 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 		return
 	}
 
-	remote, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if s.streamHandler != nil {
+		ackPad := 32 + proto.RandIntn(65)
+		if err := proto.WriteNativeOpenAck(stream, nil, ackPad); err != nil {
+			return
+		}
+		s.streamHandler(s.ctx, &serverNativeConn{stream: stream, lane: lane}, targetAddr)
+		return
+	}
+
+	var remote net.Conn
+	if s.dialTCPFn != nil {
+		dctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		remote, err = s.dialTCPFn(dctx, targetAddr)
+		cancel()
+	} else {
+		remote, err = net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	}
 	if err != nil {
 		_ = proto.WriteNativeOpenAck(stream, err, 0)
 		return
@@ -655,8 +721,6 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-
-	// Client -> Target (pooled 64KB zero-framing copy)
 	go func() {
 		defer wg.Done()
 		bp := relayCopyPool.Get().(*[]byte)
@@ -669,8 +733,6 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 			_ = tc.CloseWrite()
 		}
 	}()
-
-	// Target -> Client (pooled 64KB zero-framing copy)
 	go func() {
 		defer wg.Done()
 		bp := relayCopyPool.Get().(*[]byte)
@@ -681,12 +743,58 @@ func (s *Server) handleNativeQUICStream(stream *quic.Stream, lane *transport.Lan
 		}
 		_ = stream.Close()
 	}()
-
 	wg.Wait()
 }
 
+type serverNativeConn struct {
+	stream *quic.Stream
+	lane   *transport.Lane
+}
+
+func (c *serverNativeConn) Read(p []byte) (int, error) {
+	n, err := c.stream.Read(p)
+	if n > 0 {
+		c.lane.RecordNativeBytes(0, uint64(n))
+	}
+	return n, err
+}
+
+func (c *serverNativeConn) Write(p []byte) (int, error) {
+	n, err := c.stream.Write(p)
+	if n > 0 {
+		c.lane.RecordNativeBytes(uint64(n), 0)
+	}
+	return n, err
+}
+
+func (c *serverNativeConn) Close() error {
+	c.stream.CancelRead(0)
+	return c.stream.Close()
+}
+
+func (c *serverNativeConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (c *serverNativeConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (c *serverNativeConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
+func (c *serverNativeConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
+func (c *serverNativeConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
 func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAddr string) {
-	remote, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if s.streamHandler != nil {
+		ss.sess.SendOpenAck(st.ID, nil)
+		s.streamHandler(s.ctx, st, targetAddr)
+		_ = st.Close()
+		return
+	}
+
+	var remote net.Conn
+	var err error
+	if s.dialTCPFn != nil {
+		dctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		remote, err = s.dialTCPFn(dctx, targetAddr)
+		cancel()
+	} else {
+		remote, err = net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	}
 	if err != nil {
 		ss.sess.SendOpenAck(st.ID, err)
 		_ = st.Close()
@@ -699,9 +807,7 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 
 	go func() {
 		defer wg.Done()
-		bp := relayCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(remote, st, *bp)
-		relayCopyPool.Put(bp)
+		_, _ = io.Copy(remote, st)
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -709,9 +815,7 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 
 	go func() {
 		defer wg.Done()
-		bp := relayCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(st, remote, *bp)
-		relayCopyPool.Put(bp)
+		_, _ = io.Copy(st, remote)
 		_ = st.CloseWrite()
 	}()
 
@@ -721,14 +825,15 @@ func (s *Server) handleOpenTCP(ss *serverSession, st *transport.Stream, targetAd
 }
 
 func (s *Server) handleUDPData(ss *serverSession, assocID uint32, targetAddr string, payload []byte) {
-	dst, err := net.ResolveUDPAddr("udp", targetAddr)
-	if err != nil {
+	dst := ss.resolveUDPAddr(targetAddr)
+	if dst == nil {
 		return
 	}
 
 	ss.udpMu.Lock()
 	uconn, exists := ss.udpConns[assocID]
 	if !exists {
+		var err error
 		uconn, err = net.ListenUDP("udp", nil)
 		if err != nil {
 			ss.udpMu.Unlock()

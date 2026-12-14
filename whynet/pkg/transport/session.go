@@ -98,6 +98,10 @@ func NewSession(
 	if mode == "" {
 		mode = proto.ModeHybrid
 	}
+	// Size the reassembly budget once per process from host RAM. On a small
+	// NAT VPS / router this drops the per-stream window from ~32MiB to ~256KiB,
+	// which is the difference between "speed test finishes" and "OOM kill".
+	proto.SetReorderBudget(ReorderBudgetBytes(), ReorderChunks())
 	s := &Session{
 		ID:         id,
 		IsClient:   isClient,
@@ -1124,8 +1128,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 			}
 		}
 
-		chunk := make([]byte, chunkLen)
-		copy(chunk, p[:chunkLen])
+		chunk := p[:chunkLen]
 
 		seq := st.nextSeq
 		st.nextSeq++
