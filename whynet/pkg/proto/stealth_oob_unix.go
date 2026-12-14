@@ -4,6 +4,7 @@ package proto
 
 import (
 	"net"
+	"os"
 	"syscall"
 
 	"golang.org/x/net/ipv4"
@@ -29,11 +30,13 @@ type oobStealthPacketConn struct {
 }
 
 func wrapStealthOOB(s *StealthPacketConn, base net.PacketConn) net.PacketConn {
-	if u, ok := base.(oobUDPConn); ok {
-		return &oobStealthPacketConn{
-			StealthPacketConn: s,
-			udp:               u,
-			bc:                ipv4.NewPacketConn(u),
+	if os.Getenv("WHYNET_OOB") == "1" {
+		if u, ok := base.(oobUDPConn); ok {
+			return &oobStealthPacketConn{
+				StealthPacketConn: s,
+				udp:               u,
+				bc:                ipv4.NewPacketConn(u),
+			}
 		}
 	}
 	return s
