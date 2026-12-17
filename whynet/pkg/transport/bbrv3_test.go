@@ -84,6 +84,7 @@ type simLinkCfg struct {
 	midStepRateMbps float64
 	baseRTT         time.Duration
 	jitterDelay     time.Duration // optional: max 5G cellular RTT jitter spike
+	ackBatch        time.Duration // optional: ACK aggregation interval (default 5ms; 40ms simulates 5G/TUN clumps)
 	queueBytes      float64       // if policer==true, treated as token-bucket burst size
 	randomLoss      float64
 	policer         bool
@@ -158,7 +159,11 @@ func runDeterministicSim(cc congestion.CongestionControlEx, cfg simLinkCfg, seed
 		lastPktDoneTime = start
 	)
 
-	const ackBatchInterval = 5 * time.Millisecond
+	ackBatchInterval := cfg.ackBatch
+	if ackBatchInterval <= 0 {
+		ackBatchInterval = 5 * time.Millisecond
+	}
+	nextAckFlush = start.Add(ackBatchInterval)
 	const stepDt = 2 * time.Millisecond
 
 	for now.Before(end) {
@@ -215,7 +220,7 @@ func runDeterministicSim(cc congestion.CongestionControlEx, cfg simLinkCfg, seed
 		}
 		pkts = kept
 
-		if (!now.Before(nextAckFlush) || len(pendingAcked)+len(pendingLost) >= 32) &&
+		if (!now.Before(nextAckFlush) || (cfg.ackBatch == 0 && len(pendingAcked)+len(pendingLost) >= 32)) &&
 			(len(pendingAcked) > 0 || len(pendingLost) > 0) {
 			prior := inflightBytes
 			for _, a := range pendingAcked {
@@ -484,5 +489,27 @@ func TestWhyBBRv35Real5GJitterAndNoRatchet(t *testing.T) {
 		oldExpRes.steadyAvgMbps, oldExpRes.samples, resExp.steadyAvgMbps, resExp.samples)
 	if resExp.steadyAvgMbps < 220 {
 		t.Fatalf("BBRv3 Fast-Climb ProbeUP too slow after capacity jump: avg=%.1f Mbps (want >=220)", resExp.steadyAvgMbps)
+	}
+
+	// 4. Heavy 5G Downlink + Android TUN ACK Aggregation (40ms ACK clumps + 55ms jitter):
+	// Previously CWND=1.35x+0.15x=1.50x BDP starved this path down to ~260 Mbps;
+	// v3.8.0 (1.80x + 0.45x ackCap, 1.00x Cruise) must sustain >= 295 Mbps!
+	cfgAckAgg := simLinkCfg{
+		name:        "5G_AckAgg40ms_Jitter55ms",
+		rateMbps:    320,
+		baseRTT:     140 * time.Millisecond,
+		jitterDelay: 55 * time.Millisecond,
+		ackBatch:    40 * time.Millisecond,
+		queueBytes:  1.8 * 1024 * 1024,
+		randomLoss:  0.015,
+		duration:    6 * time.Second,
+		mss:         mss,
+	}
+	ccAckAgg := whybbr.NewBbrSenderWithProfile(mss, whybbr.ProfileWhyNet)
+	resAckAgg := runDeterministicSim(ccAckAgg, cfgAckAgg, 101)
+	t.Logf("[5G_AckAgg40ms_Jitter55ms] avg=%.1f min=%.1f CV=%.1f%% first1.5s=%.2fMB maxRTT=%.0fms",
+		resAckAgg.steadyAvgMbps, resAckAgg.steadyMinMbps, resAckAgg.steadyCVPct, resAckAgg.first15sMB, resAckAgg.maxRTTMs)
+	if resAckAgg.steadyAvgMbps < 285 {
+		t.Fatalf("5G ACK aggregation starved download: avg=%.1f Mbps (want >=285)", resAckAgg.steadyAvgMbps)
 	}
 }

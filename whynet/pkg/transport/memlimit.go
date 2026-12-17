@@ -75,10 +75,10 @@ func LowMemory() bool {
 }
 
 // SockBufBytes is the per-socket kernel UDP buffer size (only 1 socket per server/client).
-// 7 MiB on normal hosts absorbs cross-border BDP download bursts without kernel drops;
-// 2 MiB on <1GB NAT VPS/OpenWrt prevents ENOBUFS jitter while using only 4 MiB total RAM.
+// 16 MiB on normal hosts (>=640MiB) eliminates kernel UdpRcvbufErrors bursts at 300+ Mbps;
+// 2 MiB on <640MiB NAT VPS/OpenWrt prevents ENOBUFS jitter while using only 4 MiB total RAM.
 func SockBufBytes() int {
-	def := 7 << 20
+	def := 16 << 20
 	if LowMemory() {
 		def = 2 << 20
 	}

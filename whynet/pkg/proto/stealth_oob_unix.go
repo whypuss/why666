@@ -8,7 +8,12 @@ import (
 	"syscall"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
+
+type batchReader interface {
+	ReadBatch(ms []ipv4.Message, flags int) (int, error)
+}
 
 type oobUDPConn interface {
 	net.PacketConn
@@ -19,27 +24,39 @@ type oobUDPConn interface {
 	WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error)
 }
 
-// oobStealthPacketConn wraps *net.UDPConn so quic-go keeps FULL kernel optimizations:
-//   - recvmmsg batch reading (ReadBatch: up to 32 stealth UDP packets per syscall)
-//   - Linux/Android kernel UDP_SEGMENT GSO (WriteMsgUDP: up to 45 stealth packets per syscall)
-//   - ECN (IP_TOS / IPV6_TCLASS) & IP_PKTINFO preservation
+// oobStealthPacketConn wraps an unconnected *net.UDPConn so quic-go keeps FULL kernel optimizations:
+//   - recvmmsg batch reading (ReadBatch: up to 32 stealth UDP packets per syscall, IPv4 & dual-stack IPv6)
+//   - Linux kernel UDP_SEGMENT GSO (WriteMsgUDP: up to 45 stealth packets per single sendmsg syscall)
+//   - Dual-stack safe: strips non-GSO IP_PKTINFO/IPV6_PKTINFO control messages so [::]:port never fails!
 type oobStealthPacketConn struct {
 	*StealthPacketConn
 	udp oobUDPConn
-	bc  *ipv4.PacketConn
+	bc  batchReader
 }
 
 func wrapStealthOOB(s *StealthPacketConn, base net.PacketConn) net.PacketConn {
-	if os.Getenv("WHYNET_OOB") == "1" {
-		if u, ok := base.(oobUDPConn); ok {
-			return &oobStealthPacketConn{
-				StealthPacketConn: s,
-				udp:               u,
-				bc:                ipv4.NewPacketConn(u),
-			}
-		}
+	env := os.Getenv("WHYNET_OOB")
+	// Enabled by default on Linux servers (unconnected *net.UDPConn) unless WHYNET_OOB=0.
+	// Clients remain opt-in (WHYNET_OOB=1) so connected UDP sockets never hit EISCONN.
+	enable := (s.isServer && env != "0") || env == "1"
+	if !enable {
+		return s
 	}
-	return s
+	u, ok := base.(oobUDPConn)
+	if !ok {
+		return s
+	}
+	var bc batchReader
+	if la, ok := base.LocalAddr().(*net.UDPAddr); ok && la != nil && la.IP != nil && la.IP.To4() == nil {
+		bc = ipv6.NewPacketConn(u)
+	} else {
+		bc = ipv4.NewPacketConn(u)
+	}
+	return &oobStealthPacketConn{
+		StealthPacketConn: s,
+		udp:               u,
+		bc:                bc,
+	}
 }
 
 func (o *oobStealthPacketConn) SyscallConn() (syscall.RawConn, error) {
@@ -98,9 +115,8 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 				// Copy into ms[valid].Buffers[0] without swapping slice pointers so
 				// quic-go's parallel c.buffers[idx] pool tracking stays 100% aligned!
 				outLen = copy(ms[valid].Buffers[0], out)
-				copy(ms[valid].OOB[:ms[i].NN], ms[i].OOB[:ms[i].NN])
 				ms[valid].N = outLen
-				ms[valid].NN = ms[i].NN
+				ms[valid].NN = 0 // Strip PKTINFO OOB for dual-stack [::]:port safety
 				ms[valid].Flags = ms[i].Flags
 				ms[valid].Addr = ms[i].Addr
 			} else {
@@ -108,6 +124,7 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 					outLen = copy(buf, out)
 				}
 				ms[i].N = outLen
+				ms[i].NN = 0 // Strip PKTINFO OOB for dual-stack [::]:port safety
 			}
 			valid++
 		}
@@ -124,7 +141,7 @@ func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UD
 		return copy(b, rec.data), 0, 0, ua, nil
 	}
 	for {
-		n, oobn, flags, addr, err := o.udp.ReadMsgUDP(b, oob)
+		n, _, flags, addr, err := o.udp.ReadMsgUDP(b, oob)
 		if err != nil {
 			return 0, 0, 0, addr, err
 		}
@@ -137,7 +154,7 @@ func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UD
 			if outLen > 0 && &out[0] != &b[0] {
 				outLen = copy(b, out)
 			}
-			return outLen, oobn, flags, addr, nil
+			return outLen, 0, flags, addr, nil
 		}
 	}
 }

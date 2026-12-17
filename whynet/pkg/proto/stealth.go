@@ -40,10 +40,13 @@ const (
 	StealthCtrlECMPReply byte = 0x02 // [0x00][0x02][8B clientNonce]
 
 	// TailDupMaxPayload caps the Adaptive QUIC Tail-Loss Guard so only small packets
-	// (QUIC Handshake, ACKs, TLS/API/burst tails <= 380B) are duplicated under >=3% loss.
+	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=6% loss.
 	TailDupMaxPayload = 380
-	// TailDupLossThreshold is the minimum observed channel random loss (3%) before Tail Dup activates.
-	TailDupLossThreshold = 0.03
+	// TailDupLossThreshold is the minimum observed channel random loss (6%) before Tail Dup activates.
+	TailDupLossThreshold = 0.06
+	// tailDupMinIntervalNs throttles TailDup to at most 1 duplicate per 3ms (~333 pkt/s)
+	// so continuous high-rate QUIC ACK streams during 300+ Mbps downloads are never doubled.
+	tailDupMinIntervalNs = int64(3 * time.Millisecond)
 )
 
 // ReplayCache is a bounded, lock-safe TTL replay detector used to reject GFW active
@@ -437,8 +440,9 @@ type StealthPacketConn struct {
 	fragSeq      atomic.Uint32
 	lossRateBits atomic.Uint64 // lock-free float64 observed channel loss rate (0..1)
 	maxSafeWire  atomic.Int32  // client lock-free discovered safe outer wire ceiling (0 = disabled)
-	tailDupSent  atomic.Uint64
-	fragSent     atomic.Uint64
+	tailDupSent     atomic.Uint64
+	lastTailDupNano atomic.Int64
+	fragSent        atomic.Uint64
 
 	// Client-mode Extreme-Loss Packet FEC (lazily initialized; 0 bytes RAM on clean links)
 	pktFECEnabled atomic.Bool
@@ -1292,11 +1296,14 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 	err := s.writeEncodedOrFrag(p, addr, p[0] != StealthCtrlPrefix)
 	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix && loss >= TailDupLossThreshold {
-		// Adaptive QUIC Tail-Loss Guard: send a second independently salted copy
-		// of small/tail packets under >=3% random loss. Fresh salt ensures zero
-		// duplicate wire bytes and full compatibility with server replay caches.
-		_ = s.writeEncodedOrFrag(p, addr, true)
-		s.tailDupSent.Add(1)
+		// Adaptive QUIC Tail-Loss Guard: rate-limited (>=3ms spacing) so burst tails,
+		// handshake & DNS small packets are protected without doubling high-rate ACK streams.
+		nowNs := time.Now().UnixNano()
+		prevNs := s.lastTailDupNano.Load()
+		if nowNs-prevNs >= tailDupMinIntervalNs && s.lastTailDupNano.CompareAndSwap(prevNs, nowNs) {
+			_ = s.writeEncodedOrFrag(p, addr, true)
+			s.tailDupSent.Add(1)
+		}
 	}
 	if err != nil {
 		return 0, err
