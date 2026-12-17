@@ -446,20 +446,20 @@ func (l *Lane) Stats() LaneStats {
 	}
 }
 
-// ApplyWhyUDPCongestion installs WhyNet's WhyBBRv3 (default — flat BBRv2/v3 with
-// inflight_hi headroom, gentle 1.15x/0.90x probing, and 0.5x BDP ProbeRTT),
-// legacy BBRv1 (WHYNET_CC=bbr2), quic-go default Cubic (WHYNET_CC=cubic), or
-// Hysteria2 Brutal (WHYNET_CC=brutal or mbps>0 when not forced to bbr3/bbr2/cubic).
+// ApplyWhyUDPCongestion installs WhyNet's default BBR congestion controller
+// (proven QUICHE BBR standard — 315+ Mbps / 2-6ms jitter on 5G without heuristic collapse),
+// opt-in WhyBBRv3.5 (WHYNET_CC=bbr3), quic-go default Cubic (WHYNET_CC=cubic), or
+// Hysteria2 Brutal (WHYNET_CC=brutal or mbps>0 when not forced to bbr2/bbr3/cubic).
 //
 // Env overrides:
-//   - WHYNET_CC=bbr3|bbr2|cubic|brutal
-//   - WHYNET_BBR_PROFILE=standard|conservative|aggressive (only for WHYNET_CC=bbr2)
+//   - WHYNET_CC=bbr2|bbr3|cubic|brutal (default: bbr2)
+//   - WHYNET_BBR_PROFILE=standard|conservative|aggressive (for bbr2)
 func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	ApplyWhyUDPCongestionWithLoss(qconn, mbps, nil)
 }
 
-// ApplyWhyUDPCongestionWithLoss installs WhyBBRv3.5 (default) and wires optional live
-// random-loss feedback into StealthPacketConn Tail-Loss Guard & Adaptive Datagram FEC.
+// ApplyWhyUDPCongestionWithLoss installs WhyUDP's congestion controller (default bbr2 standard;
+// opt-in WHYNET_CC=bbr3 for WhyBBRv3.5 with live random-loss feedback).
 func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(float64)) {
 	if qconn == nil {
 		return
@@ -483,37 +483,36 @@ func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(fl
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
 		return
 	}
-	if ccEnv == "bbr2" || strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE")) != "" && ccEnv != "bbr3" {
-		profile := bbr2.ProfileStandard
-		if LowMemory() {
-			profile = bbr2.ProfileConservative
+	if ccEnv == "bbr3" {
+		sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
+		if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
+			if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
+				sender.SetResumeHint(hint)
+			}
+			sender.SetHintCallback(func(h whybbr.ResumeHint) {
+				whybbr.DefaultPathCache.Store(cacheKey, h)
+			})
 		}
-		switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
-		case "conservative":
-			profile = bbr2.ProfileConservative
-		case "standard":
-			profile = bbr2.ProfileStandard
-		case "aggressive":
-			profile = bbr2.ProfileAggressive
+		if onLoss != nil {
+			sender.SetLossCallback(onLoss)
 		}
-		qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
+		qconn.SetCongestionControl(sender)
 		return
 	}
-	// Default: WhyBBRv3.5 (QUICHE sampler + 16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT
-	// + RFC 9406 HyStart++/Policer Guard + Loss Fate 1/(1-p) + RFC 9959 Careful Resume).
-	sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
-	if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
-		if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
-			sender.SetResumeHint(hint)
-		}
-		sender.SetHintCallback(func(h whybbr.ResumeHint) {
-			whybbr.DefaultPathCache.Store(cacheKey, h)
-		})
+	// Default: proven QUICHE BBR (bbr2 ProfileStandard on normal hosts, ProfileConservative on <640MiB NAT VPS).
+	profile := bbr2.ProfileStandard
+	if LowMemory() {
+		profile = bbr2.ProfileConservative
 	}
-	if onLoss != nil {
-		sender.SetLossCallback(onLoss)
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
+	case "conservative":
+		profile = bbr2.ProfileConservative
+	case "standard":
+		profile = bbr2.ProfileStandard
+	case "aggressive":
+		profile = bbr2.ProfileAggressive
 	}
-	qconn.SetCongestionControl(sender)
+	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:
