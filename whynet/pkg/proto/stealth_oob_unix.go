@@ -35,11 +35,8 @@ type oobStealthPacketConn struct {
 }
 
 func wrapStealthOOB(s *StealthPacketConn, base net.PacketConn) net.PacketConn {
-	env := os.Getenv("WHYNET_OOB")
-	// Enabled by default on Linux servers (unconnected *net.UDPConn) unless WHYNET_OOB=0.
-	// Clients remain opt-in (WHYNET_OOB=1) so connected UDP sockets never hit EISCONN.
-	enable := (s.isServer && env != "0") || env == "1"
-	if !enable {
+	// Opt-in via WHYNET_OOB=1 (keeps dual-stack & loopback compatibility 100% rock-solid by default).
+	if os.Getenv("WHYNET_OOB") != "1" {
 		return s
 	}
 	u, ok := base.(oobUDPConn)
