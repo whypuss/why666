@@ -407,6 +407,23 @@ var gsoBufPool = sync.Pool{
 //     of already AEAD-encrypted payloads!), keeping throughput ~99% of raw QUIC.
 //  4. On the server, ANY unauthenticated or replayed UDP probe is SILENTLY DROPPED
 //     before ever reaching quic-go, defeating active UDP/QUIC probing completely.
+type stealthPeer struct {
+	addr     net.Addr
+	lossBits atomic.Uint64
+	safeWire atomic.Int32
+	fecEn    atomic.Bool
+	mu       sync.Mutex
+	fecEnc   *PacketFECEncoder
+	fecDec   *PacketFECDecoder
+}
+
+type recoveredPkt struct {
+	data []byte
+	addr net.Addr
+}
+
+const maxRecoveredQueue = 64
+
 type StealthPacketConn struct {
 	net.PacketConn
 	key          [32]byte
@@ -415,12 +432,79 @@ type StealthPacketConn struct {
 	bootPrefix   [4]byte
 	bootMask     [8]byte
 	saltSeq      atomic.Uint32
+	fragSeq      atomic.Uint32
 	lossRateBits atomic.Uint64 // lock-free float64 observed channel loss rate (0..1)
+	maxSafeWire  atomic.Int32  // client lock-free discovered safe outer wire ceiling (0 = disabled)
 	tailDupSent  atomic.Uint64
+	fragSent     atomic.Uint64
+
+	// Client-mode Extreme-Loss Packet FEC (lazily initialized; 0 bytes RAM on clean links)
+	pktFECEnabled atomic.Bool
+	clientFECMu   sync.Mutex
+	pktFECEnc     *PacketFECEncoder
+	pktFECDec     *PacketFECDecoder
+	clientRAddr   atomic.Value // stores net.Addr for async 8ms burst-tail FEC flush & runtime blackhole guard
+
+	// Server-mode per-peer state (guarded by hasPeers atomic.Bool so clean links have 0 locks)
+	hasPeers atomic.Bool
+	peersMu  sync.RWMutex
+	peers    map[string]*stealthPeer
+
+	// Sub-MTU fragment reassembly (lazily allocated) & zero-delay FEC recovery queue
+	fragOnce       sync.Once
+	frags          *fragReassembler
+	recoveredCount atomic.Int32
+	recoveredMu    sync.Mutex
+	recoveredQ     []recoveredPkt
+
+	// Passive size-blackhole self-healing
+	sizeProbeCh         chan sizeProbeEcho
+	smallRxCount        atomic.Uint64
+	lastRuntimeProbeSec atomic.Int64
+	runtimeProbing      atomic.Bool
+}
+
+func (s *StealthPacketConn) stealthCore() *StealthPacketConn {
+	return s
+}
+
+func (s *StealthPacketConn) getFragReassembler() *fragReassembler {
+	s.fragOnce.Do(func() {
+		s.frags = newFragReassembler()
+	})
+	return s.frags
+}
+
+// Close stops any active Packet FEC burst-tail flush timers and closes the underlying socket.
+func (s *StealthPacketConn) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.clientFECMu.Lock()
+	if s.pktFECEnc != nil {
+		s.pktFECEnc.Close()
+	}
+	s.clientFECMu.Unlock()
+
+	if s.hasPeers.Load() {
+		s.peersMu.Lock()
+		for k, p := range s.peers {
+			p.mu.Lock()
+			if p.fecEnc != nil {
+				p.fecEnc.Close()
+			}
+			p.mu.Unlock()
+			delete(s.peers, k)
+		}
+		s.hasPeers.Store(false)
+		s.peersMu.Unlock()
+	}
+	return s.PacketConn.Close()
 }
 
 // SetLossRate updates the live observed channel random loss rate (0..1) used by
-// the Adaptive QUIC Tail-Loss Guard. Safe for concurrent calls with zero locks.
+// the Adaptive QUIC Tail-Loss Guard, Extreme-Loss Packet FEC (>=10%), and runtime
+// passive size-blackhole guard. Safe for concurrent calls.
 func (s *StealthPacketConn) SetLossRate(loss float64) {
 	if s == nil {
 		return
@@ -432,6 +516,263 @@ func (s *StealthPacketConn) SetLossRate(loss float64) {
 		loss = 1
 	}
 	s.lossRateBits.Store(math.Float64bits(loss))
+
+	if !s.isServer && s.pktFECEnabled.Load() {
+		s.clientFECMu.Lock()
+		if s.pktFECEnc == nil && loss >= PktFECActivateLoss {
+			s.pktFECEnc = NewPacketFECEncoder(s.flushClientFECParities)
+			s.pktFECEnc.SetEnabled(true)
+		}
+		enc := s.pktFECEnc
+		s.clientFECMu.Unlock()
+		if enc != nil {
+			enc.UpdateLoss(loss)
+		}
+	}
+
+	// Runtime passive size-blackhole guard: if catastrophic loss (>=60%) occurs while
+	// small packets are still flowing cleanly, quietly probe stepped sizes without dropping QUIC.
+	if !s.isServer && loss >= 0.60 && s.maxSafeWire.Load() == 0 && s.smallRxCount.Load() >= 2 {
+		s.maybeTriggerRuntimeBlackholeProbe()
+	}
+}
+
+func (s *StealthPacketConn) maybeTriggerRuntimeBlackholeProbe() {
+	raddrVal := s.clientRAddr.Load()
+	raddr, ok := raddrVal.(net.Addr)
+	if !ok || raddr == nil {
+		return
+	}
+	nowSec := time.Now().Unix()
+	last := s.lastRuntimeProbeSec.Load()
+	if last != 0 && nowSec-last < int64(runtimeProbeCooldown.Seconds()) {
+		return
+	}
+	if !s.runtimeProbing.CompareAndSwap(false, true) {
+		return
+	}
+	s.lastRuntimeProbeSec.Store(nowSec)
+	go func() {
+		defer s.runtimeProbing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), sizeProbeMaxWait+200*time.Millisecond)
+		defer cancel()
+		best, ok := ProbeSafeWireSize(ctx, s, raddr, RuntimeBlackholeSizeSteps, 150*time.Millisecond, false)
+		if ok && best >= MinSafeWireSize && best < MaxStealthUDPPacketSize {
+			s.SetMaxSafeWireSize(best)
+			DefaultMTUPathCache.Store(raddr.String(), best)
+			SendMTUHint(s, raddr, best)
+		}
+	}()
+}
+
+// SetPacketFECEnabled enables/disables Extreme-Loss QUIC Packet FEC on a client StealthPacketConn.
+func (s *StealthPacketConn) SetPacketFECEnabled(on bool) {
+	if s == nil {
+		return
+	}
+	s.pktFECEnabled.Store(on)
+	if !on {
+		s.clientFECMu.Lock()
+		if s.pktFECEnc != nil {
+			s.pktFECEnc.SetEnabled(false)
+		}
+		s.clientFECMu.Unlock()
+		return
+	}
+	// If loss is already >=10%, wake encoder immediately.
+	if loss := s.LossRate(); loss >= PktFECActivateLoss {
+		s.SetLossRate(loss)
+	}
+}
+
+// SetMaxSafeWireSize clamps outgoing outer UDP packet size on blackholed/low-MTU links.
+// Pass 0 to disable fragmentation (default on healthy links).
+func (s *StealthPacketConn) SetMaxSafeWireSize(safeWire int) {
+	if s == nil {
+		return
+	}
+	if safeWire <= 0 || safeWire >= MaxStealthUDPPacketSize {
+		s.maxSafeWire.Store(0)
+		return
+	}
+	if safeWire < MinSafeWireSize {
+		safeWire = MinSafeWireSize
+	}
+	s.maxSafeWire.Store(int32(safeWire))
+}
+
+// MaxSafeWireSize returns the active safe outer wire ceiling (0 if disabled).
+func (s *StealthPacketConn) MaxSafeWireSize() int {
+	if s == nil {
+		return 0
+	}
+	return int(s.maxSafeWire.Load())
+}
+
+// PacketFECActive reports whether Extreme-Loss QUIC Packet FEC is currently emitting parity.
+func (s *StealthPacketConn) PacketFECActive() bool {
+	if s == nil {
+		return false
+	}
+	s.clientFECMu.Lock()
+	enc := s.pktFECEnc
+	s.clientFECMu.Unlock()
+	return enc != nil && enc.IsActive()
+}
+
+// PacketFECRecoveredCount returns total lost QUIC packets reconstructed by Packet FEC.
+func (s *StealthPacketConn) PacketFECRecoveredCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	var total uint64
+	s.clientFECMu.Lock()
+	if s.pktFECDec != nil {
+		total += s.pktFECDec.RecoveredCount()
+	}
+	s.clientFECMu.Unlock()
+	if s.hasPeers.Load() {
+		s.peersMu.RLock()
+		for _, p := range s.peers {
+			p.mu.Lock()
+			if p.fecDec != nil {
+				total += p.fecDec.RecoveredCount()
+			}
+			p.mu.Unlock()
+		}
+		s.peersMu.RUnlock()
+	}
+	return total
+}
+
+// FragSentCount returns the number of sub-MTU StealthCtrlFrag packets emitted.
+func (s *StealthPacketConn) FragSentCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.fragSent.Load()
+}
+
+func (s *StealthPacketConn) getOrCreatePeer(addr net.Addr) *stealthPeer {
+	key := addr.String()
+	s.peersMu.RLock()
+	p := s.peers[key]
+	s.peersMu.RUnlock()
+	if p != nil {
+		return p
+	}
+	s.peersMu.Lock()
+	if s.peers == nil {
+		s.peers = make(map[string]*stealthPeer, 8)
+	}
+	p = s.peers[key]
+	if p == nil {
+		p = &stealthPeer{addr: addr}
+		s.peers[key] = p
+		s.hasPeers.Store(true)
+	}
+	s.peersMu.Unlock()
+	return p
+}
+
+func (s *StealthPacketConn) lookupPeer(addr net.Addr) *stealthPeer {
+	if !s.hasPeers.Load() || addr == nil {
+		return nil
+	}
+	s.peersMu.RLock()
+	p := s.peers[addr.String()]
+	s.peersMu.RUnlock()
+	return p
+}
+
+// SetPeerLossRate updates per-client random loss on a server StealthPacketConn.
+func (s *StealthPacketConn) SetPeerLossRate(addr net.Addr, loss float64) {
+	if s == nil || addr == nil {
+		return
+	}
+	if !s.isServer {
+		s.SetLossRate(loss)
+		return
+	}
+	if loss < 0 {
+		loss = 0
+	}
+	if loss > 1 {
+		loss = 1
+	}
+	p := s.lookupPeer(addr)
+	if p == nil {
+		if loss < TailDupLossThreshold {
+			return
+		}
+		p = s.getOrCreatePeer(addr)
+	}
+	p.lossBits.Store(math.Float64bits(loss))
+	if p.fecEn.Load() {
+		p.mu.Lock()
+		if p.fecEnc == nil && loss >= PktFECActivateLoss {
+			peerAddr := p.addr
+			p.fecEnc = NewPacketFECEncoder(func(pars [][]byte) {
+				for _, par := range pars {
+					_ = s.writeEncodedOrFrag(par, peerAddr, false)
+				}
+			})
+			p.fecEnc.SetEnabled(true)
+		}
+		enc := p.fecEnc
+		p.mu.Unlock()
+		if enc != nil {
+			enc.UpdateLoss(loss)
+		}
+	}
+}
+
+// SetPeerPacketFEC enables or disables per-client Extreme-Loss Packet FEC on a server.
+func (s *StealthPacketConn) SetPeerPacketFEC(addr net.Addr, enabled bool) {
+	if s == nil || addr == nil {
+		return
+	}
+	if !s.isServer {
+		s.SetPacketFECEnabled(enabled)
+		return
+	}
+	if !enabled {
+		if p := s.lookupPeer(addr); p != nil {
+			p.fecEn.Store(false)
+			p.mu.Lock()
+			if p.fecEnc != nil {
+				p.fecEnc.SetEnabled(false)
+			}
+			p.mu.Unlock()
+		}
+		return
+	}
+	p := s.getOrCreatePeer(addr)
+	p.fecEn.Store(true)
+	if loss := math.Float64frombits(p.lossBits.Load()); loss >= PktFECActivateLoss {
+		s.SetPeerLossRate(addr, loss)
+	}
+}
+
+// RemovePeer cleans up per-client state when a server QUIC connection closes.
+func (s *StealthPacketConn) RemovePeer(addr net.Addr) {
+	if s == nil || !s.isServer || addr == nil || !s.hasPeers.Load() {
+		return
+	}
+	key := addr.String()
+	s.peersMu.Lock()
+	if p, ok := s.peers[key]; ok {
+		p.mu.Lock()
+		if p.fecEnc != nil {
+			p.fecEnc.Close()
+		}
+		p.mu.Unlock()
+		delete(s.peers, key)
+		if len(s.peers) == 0 {
+			s.hasPeers.Store(false)
+		}
+	}
+	s.peersMu.Unlock()
 }
 
 // LossRate returns the current observed channel random loss rate (0..1).
@@ -452,9 +793,114 @@ func (s *StealthPacketConn) TailDupCount() uint64 {
 
 // SetStealthLossRate updates the live loss rate on any StealthPacketConn (including OOB wrappers).
 func SetStealthLossRate(pc net.PacketConn, loss float64) {
-	if setter, ok := pc.(interface{ SetLossRate(float64) }); ok {
-		setter.SetLossRate(loss)
+	if s := unwrapStealthCore(pc); s != nil {
+		s.SetLossRate(loss)
 	}
+}
+
+// SetStealthPacketFEC toggles Extreme-Loss QUIC Packet FEC on any client StealthPacketConn.
+func SetStealthPacketFEC(pc net.PacketConn, enabled bool) {
+	if s := unwrapStealthCore(pc); s != nil {
+		s.SetPacketFECEnabled(enabled)
+	}
+}
+
+// SetStealthMaxSafeWire sets the max safe outer wire ceiling on any StealthPacketConn.
+func SetStealthMaxSafeWire(pc net.PacketConn, safeWire int) {
+	if s := unwrapStealthCore(pc); s != nil {
+		s.SetMaxSafeWireSize(safeWire)
+	}
+}
+
+// SetStealthPeerLossRate updates per-client loss rate on a server StealthPacketConn.
+func SetStealthPeerLossRate(pc net.PacketConn, addr net.Addr, loss float64) {
+	if s := unwrapStealthCore(pc); s != nil {
+		s.SetPeerLossRate(addr, loss)
+	}
+}
+
+// SetStealthPeerPacketFEC toggles per-client Extreme-Loss Packet FEC on a server StealthPacketConn.
+func SetStealthPeerPacketFEC(pc net.PacketConn, addr net.Addr, enabled bool) {
+	if s := unwrapStealthCore(pc); s != nil {
+		s.SetPeerPacketFEC(addr, enabled)
+	}
+}
+
+// RemoveStealthPeer removes per-client state on a server StealthPacketConn.
+func RemoveStealthPeer(pc net.PacketConn, addr net.Addr) {
+	if s := unwrapStealthCore(pc); s != nil {
+		s.RemovePeer(addr)
+	}
+}
+
+func (s *StealthPacketConn) flushClientFECParities(pars [][]byte) {
+	raddrVal := s.clientRAddr.Load()
+	raddr, ok := raddrVal.(net.Addr)
+	if !ok || raddr == nil {
+		return
+	}
+	for _, par := range pars {
+		_ = s.writeEncodedOrFrag(par, raddr, false)
+	}
+}
+
+func (s *StealthPacketConn) enqueueRecovered(data []byte, addr net.Addr) {
+	s.recoveredMu.Lock()
+	if len(s.recoveredQ) < maxRecoveredQueue {
+		s.recoveredQ = append(s.recoveredQ, recoveredPkt{data: data, addr: addr})
+		s.recoveredCount.Store(int32(len(s.recoveredQ)))
+	}
+	s.recoveredMu.Unlock()
+}
+
+func (s *StealthPacketConn) popRecovered() (recoveredPkt, bool) {
+	if s.recoveredCount.Load() == 0 {
+		return recoveredPkt{}, false
+	}
+	s.recoveredMu.Lock()
+	if len(s.recoveredQ) == 0 {
+		s.recoveredCount.Store(0)
+		s.recoveredMu.Unlock()
+		return recoveredPkt{}, false
+	}
+	pkt := s.recoveredQ[0]
+	copy(s.recoveredQ, s.recoveredQ[1:])
+	s.recoveredQ[len(s.recoveredQ)-1] = recoveredPkt{}
+	s.recoveredQ = s.recoveredQ[:len(s.recoveredQ)-1]
+	s.recoveredCount.Store(int32(len(s.recoveredQ)))
+	s.recoveredMu.Unlock()
+	return pkt, true
+}
+
+func (s *StealthPacketConn) shouldBypassGSO(addr net.Addr) bool {
+	if !s.isServer {
+		if s.maxSafeWire.Load() > 0 {
+			return true
+		}
+		if s.pktFECEnabled.Load() && s.PacketFECActive() {
+			return true
+		}
+		return false
+	}
+	if !s.hasPeers.Load() || addr == nil {
+		return false
+	}
+	p := s.lookupPeer(addr)
+	if p == nil {
+		return false
+	}
+	if p.safeWire.Load() > 0 {
+		return true
+	}
+	if p.fecEn.Load() {
+		p.mu.Lock()
+		active := p.fecEnc != nil && p.fecEnc.IsActive()
+		p.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
 }
 
 // NewStealthPacketConn wraps base with WhyNet v3 Turbo authenticated QUIC-masking obfuscation.
@@ -467,9 +913,10 @@ func NewStealthPacketConn(base net.PacketConn, token string, isServer bool) net.
 
 func newStealthPacketConnCore(base net.PacketConn, token string, isServer bool) *StealthPacketConn {
 	s := &StealthPacketConn{
-		PacketConn: base,
-		key:        blake2b.Sum256([]byte("whynet-v3-udp:" + token)),
-		isServer:   isServer,
+		PacketConn:  base,
+		key:         blake2b.Sum256([]byte("whynet-v3-udp:" + token)),
+		isServer:    isServer,
+		sizeProbeCh: make(chan sizeProbeEcho, 16),
 	}
 	if isServer {
 		s.replay = NewReplayCache(5*time.Minute, 65536)
@@ -622,7 +1069,10 @@ func (s *StealthPacketConn) decodePacketInPlace(raw []byte) (int, bool) {
 
 	firstByte := raw[StealthUDPHeaderSize] ^ ks0[2]
 	isLongHeader := (firstByte & 0x80) != 0
-	if s.isServer && isLongHeader {
+	isFragPart0 := firstByte == StealthCtrlPrefix && origLen >= stealthFragHeaderSize &&
+		(raw[StealthUDPHeaderSize+1]^ks0[3]) == StealthCtrlFrag &&
+		(raw[StealthUDPHeaderSize+4]^ks0[6]) == 0
+	if s.isServer && (isLongHeader || isFragPart0) {
 		if !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
 			return 0, false
 		}
@@ -664,14 +1114,10 @@ func (s *StealthPacketConn) decodePacketInPlace(raw []byte) (int, bool) {
 	return origLen, true
 }
 
-func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if len(p) > 65000 {
-		return 0, fmt.Errorf("whynet stealth udp packet too large: %d", len(p))
-	}
-	need := StealthUDPHeaderSize + len(p) + 64
+// writeRawStealthNoFrag sends payload with 19B stealth framing without fragmentation or padding
+// (used for exact-size StealthCtrlSizeReq/Reply probes and MTU hints).
+func (s *StealthPacketConn) writeRawStealthNoFrag(p []byte, addr net.Addr) error {
+	need := StealthUDPHeaderSize + len(p)
 	var bufPtr *[]byte
 	var dst []byte
 	if need <= 2048 {
@@ -680,20 +1126,156 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	} else {
 		dst = make([]byte, need)
 	}
-	totalLen := s.encodePacket(dst, p, true)
+	totalLen := s.encodePacket(dst, p, false)
 	_, err := s.PacketConn.WriteTo(dst[:totalLen], addr)
-	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix {
-		if math.Float64frombits(s.lossRateBits.Load()) >= TailDupLossThreshold {
-			// Adaptive QUIC Tail-Loss Guard: send a second independently salted copy
-			// of small/tail packets under >=3% random loss. Fresh salt ensures zero
-			// duplicate wire bytes and full compatibility with server replay caches.
-			totalLen2 := s.encodePacket(dst, p, true)
-			_, _ = s.PacketConn.WriteTo(dst[:totalLen2], addr)
-			s.tailDupSent.Add(1)
-		}
-	}
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
+	}
+	return err
+}
+
+func (s *StealthPacketConn) safeWireFor(addr net.Addr) int {
+	if !s.isServer {
+		return int(s.maxSafeWire.Load())
+	}
+	if p := s.lookupPeer(addr); p != nil {
+		return int(p.safeWire.Load())
+	}
+	return 0
+}
+
+func (s *StealthPacketConn) peerLossAndFEC(addr net.Addr) (float64, *PacketFECEncoder) {
+	if !s.isServer {
+		loss := math.Float64frombits(s.lossRateBits.Load())
+		if !s.pktFECEnabled.Load() {
+			return loss, nil
+		}
+		s.clientFECMu.Lock()
+		enc := s.pktFECEnc
+		s.clientFECMu.Unlock()
+		if enc != nil && enc.IsActive() {
+			return loss, enc
+		}
+		return loss, nil
+	}
+	if !s.hasPeers.Load() || addr == nil {
+		return math.Float64frombits(s.lossRateBits.Load()), nil
+	}
+	p := s.lookupPeer(addr)
+	if p == nil {
+		return math.Float64frombits(s.lossRateBits.Load()), nil
+	}
+	loss := math.Float64frombits(p.lossBits.Load())
+	if !p.fecEn.Load() {
+		return loss, nil
+	}
+	p.mu.Lock()
+	enc := p.fecEnc
+	p.mu.Unlock()
+	if enc != nil && enc.IsActive() {
+		return loss, enc
+	}
+	return loss, nil
+}
+
+// writeEncodedOrFrag encodes p into dst (or splits into authenticated sub-MTU StealthCtrlFrag
+// chunks ONLY when a passive size-blackhole ceiling safeWire > 0 is active and exceeded).
+func (s *StealthPacketConn) writeEncodedOrFrag(p []byte, addr net.Addr, allowPad bool) error {
+	safeWire := s.safeWireFor(addr)
+	if safeWire == 0 || StealthUDPHeaderSize+len(p) <= safeWire {
+		need := StealthUDPHeaderSize + len(p) + 64
+		var bufPtr *[]byte
+		var dst []byte
+		if need <= 2048 {
+			bufPtr = udpBufPool.Get().(*[]byte)
+			dst = *bufPtr
+		} else {
+			dst = make([]byte, need)
+		}
+		pad := allowPad && safeWire == 0
+		totalLen := s.encodePacket(dst, p, pad)
+		_, err := s.PacketConn.WriteTo(dst[:totalLen], addr)
+		if bufPtr != nil {
+			udpBufPool.Put(bufPtr)
+		}
+		return err
+	}
+
+	// Sub-MTU fragmentation (only on discovered size-blackholed / narrow-MTU paths):
+	maxChunk := safeWire - StealthUDPHeaderSize - stealthFragHeaderSize
+	if maxChunk < 256 {
+		maxChunk = 256
+	}
+	totalParts := (len(p) + maxChunk - 1) / maxChunk
+	if totalParts > fragMaxParts {
+		// Safety fallback: send unfragmented if payload somehow exceeds 8 chunks.
+		return s.writeRawStealthNoFrag(p, addr)
+	}
+	fragID := uint16(s.fragSeq.Add(1))
+	bufPtr := udpBufPool.Get().(*[]byte)
+	defer udpBufPool.Put(bufPtr)
+	dst := *bufPtr
+	var fragBuf [MaxStealthUDPPacketSize]byte
+
+	var firstErr error
+	for idx := 0; idx < totalParts; idx++ {
+		start := idx * maxChunk
+		end := start + maxChunk
+		if end > len(p) {
+			end = len(p)
+		}
+		chunkLen := end - start
+		fragBuf[0] = StealthCtrlPrefix
+		fragBuf[1] = StealthCtrlFrag
+		binary.BigEndian.PutUint16(fragBuf[2:4], fragID)
+		fragBuf[4] = byte(idx)
+		fragBuf[5] = byte(totalParts)
+		copy(fragBuf[stealthFragHeaderSize:stealthFragHeaderSize+chunkLen], p[start:end])
+		totalLen := s.encodePacket(dst, fragBuf[:stealthFragHeaderSize+chunkLen], false)
+		if _, err := s.PacketConn.WriteTo(dst[:totalLen], addr); err != nil && firstErr == nil {
+			firstErr = err
+		} else {
+			s.fragSent.Add(1)
+		}
+	}
+	return firstErr
+}
+
+func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) > 65000 {
+		return 0, fmt.Errorf("whynet stealth udp packet too large: %d", len(p))
+	}
+	if !s.isServer && addr != nil && s.clientRAddr.Load() == nil {
+		s.clientRAddr.Store(addr)
+	}
+
+	loss, fecEnc := s.peerLossAndFEC(addr)
+	isQUIC1RTT := (p[0]&0x80) == 0 && p[0] != StealthCtrlPrefix
+
+	// Extreme-Loss Adaptive QUIC Packet FEC (active ONLY when random loss >= 10%):
+	if fecEnc != nil && isQUIC1RTT && len(p) <= pktFECMaxDataSize {
+		if dataWire, parities := fecEnc.Encode(p); dataWire != nil {
+			err := s.writeEncodedOrFrag(dataWire, addr, false)
+			for _, par := range parities {
+				_ = s.writeEncodedOrFrag(par, addr, false)
+			}
+			if err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+	}
+
+	err := s.writeEncodedOrFrag(p, addr, p[0] != StealthCtrlPrefix)
+	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix && loss >= TailDupLossThreshold {
+		// Adaptive QUIC Tail-Loss Guard: send a second independently salted copy
+		// of small/tail packets under >=3% random loss. Fresh salt ensures zero
+		// duplicate wire bytes and full compatibility with server replay caches.
+		_ = s.writeEncodedOrFrag(p, addr, true)
+		s.tailDupSent.Add(1)
 	}
 	if err != nil {
 		return 0, err
@@ -701,24 +1283,131 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-// handleControlPacket handles authenticated 0x00-prefixed control datagrams (ECMP probe echo)
-// before they ever reach quic-go. Returns true if consumed.
-func (s *StealthPacketConn) handleControlPacket(payload []byte, addr net.Addr) bool {
-	if len(payload) < 2 || payload[0] != StealthCtrlPrefix {
-		return false
+func (s *StealthPacketConn) getOrCreateFECDecoder(addr net.Addr) *PacketFECDecoder {
+	if !s.isServer {
+		s.clientFECMu.Lock()
+		if s.pktFECDec == nil {
+			s.pktFECDec = NewPacketFECDecoder()
+		}
+		dec := s.pktFECDec
+		s.clientFECMu.Unlock()
+		return dec
 	}
-	if s.isServer && payload[1] == StealthCtrlECMPReq && len(payload) >= 10 && len(payload) <= 64 {
-		var reply [10]byte
-		reply[0] = StealthCtrlPrefix
-		reply[1] = StealthCtrlECMPReply
-		copy(reply[2:10], payload[2:10])
-		_, _ = s.WriteTo(reply[:], addr)
-		return true
+	p := s.getOrCreatePeer(addr)
+	p.mu.Lock()
+	if p.fecDec == nil {
+		p.fecDec = NewPacketFECDecoder()
 	}
-	return false
+	dec := p.fecDec
+	p.mu.Unlock()
+	return dec
+}
+
+// processDecodedPacket handles authenticated 0x00-prefixed control, sub-MTU fragment, and
+// Extreme-Loss Packet FEC frames before they reach quic-go.
+// Returns (payloadToDeliver, true) when a packet should be handed to the caller, or (nil, false) if consumed.
+func (s *StealthPacketConn) processDecodedPacket(payload []byte, addr net.Addr, depth int) ([]byte, bool) {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	if payload[0] != StealthCtrlPrefix {
+		if !s.isServer && len(payload) <= TailDupMaxPayload {
+			s.smallRxCount.Add(1)
+		}
+		return payload, true
+	}
+	if len(payload) < 2 {
+		return nil, false
+	}
+
+	switch payload[1] {
+	case StealthCtrlECMPReq:
+		if s.isServer && len(payload) >= 10 && len(payload) <= 64 {
+			var reply [10]byte
+			reply[0] = StealthCtrlPrefix
+			reply[1] = StealthCtrlECMPReply
+			copy(reply[2:10], payload[2:10])
+			_ = s.writeRawStealthNoFrag(reply[:], addr)
+		}
+		return nil, false
+
+	case StealthCtrlECMPReply:
+		// Consumed by client SelectBestECMPUDP caller.
+		return payload, true
+
+	case StealthCtrlSizeReq:
+		if s.isServer && len(payload) >= stealthSizeCtrlHeader {
+			nonce := binary.BigEndian.Uint64(payload[2:10])
+			targetWire := int(binary.BigEndian.Uint16(payload[10:12]))
+			if targetWire >= StealthUDPHeaderSize+stealthSizeCtrlHeader && targetWire <= MaxStealthUDPPacketSize {
+				rep := buildSizeCtrlPacket(StealthCtrlSizeReply, nonce, targetWire)
+				_ = s.writeRawStealthNoFrag(rep, addr)
+			}
+		}
+		return nil, false
+
+	case StealthCtrlSizeReply:
+		if !s.isServer && len(payload) >= stealthSizeCtrlHeader {
+			nonce := binary.BigEndian.Uint64(payload[2:10])
+			echoedWire := int(binary.BigEndian.Uint16(payload[10:12]))
+			select {
+			case s.sizeProbeCh <- sizeProbeEcho{nonce: nonce, wireSize: echoedWire}:
+			default:
+			}
+		}
+		return nil, false
+
+	case StealthCtrlMTUHint:
+		if s.isServer && len(payload) >= stealthMTUHintSize && addr != nil {
+			safeWire := int(binary.BigEndian.Uint16(payload[2:4]))
+			if safeWire == 0 {
+				if p := s.lookupPeer(addr); p != nil {
+					p.safeWire.Store(0)
+				}
+			} else if safeWire >= MinSafeWireSize && safeWire < MaxStealthUDPPacketSize {
+				p := s.getOrCreatePeer(addr)
+				p.safeWire.Store(int32(safeWire))
+			}
+		}
+		return nil, false
+
+	case StealthCtrlFrag:
+		if depth >= 1 || addr == nil {
+			return nil, false
+		}
+		full, complete := s.getFragReassembler().Feed(addr.String(), payload, time.Now())
+		if !complete {
+			return nil, false
+		}
+		return s.processDecodedPacket(full, addr, depth+1)
+
+	case StealthCtrlFECData, StealthCtrlFECParity:
+		dec := s.getOrCreateFECDecoder(addr)
+		imm, recs := dec.Decode(payload)
+		if imm != nil {
+			for _, r := range recs {
+				s.enqueueRecovered(r, addr)
+			}
+			return imm, true
+		}
+		if len(recs) > 0 {
+			for i := 1; i < len(recs); i++ {
+				s.enqueueRecovered(recs[i], addr)
+			}
+			return recs[0], true
+		}
+		return nil, false
+
+	default:
+		return nil, false
+	}
 }
 
 func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if rec, ok := s.popRecovered(); ok {
+		n := copy(p, rec.data)
+		return n, rec.addr, nil
+	}
 	if len(p) >= MaxStealthUDPPacketSize+64 {
 		// Zero-pool in-place fast path!
 		for {
@@ -727,8 +1416,14 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				return 0, addr, err
 			}
 			if origLen, ok := s.decodePacketInPlace(p[:n]); ok {
-				if s.handleControlPacket(p[:origLen], addr) {
+				out, emit := s.processDecodedPacket(p[:origLen], addr, 0)
+				if !emit {
 					continue
+				}
+				if len(out) > 0 && &out[0] != &p[0] {
+					origLen = copy(p, out)
+				} else {
+					origLen = len(out)
 				}
 				return origLen, addr, nil
 			}
@@ -743,14 +1438,12 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, addr, err
 		}
 		if origLen, ok := s.decodePacketInPlace(raw[:n]); ok {
-			if s.handleControlPacket(raw[:origLen], addr) {
+			out, emit := s.processDecodedPacket(raw[:origLen], addr, 0)
+			if !emit {
 				continue
 			}
-			if origLen > len(p) {
-				origLen = len(p)
-			}
-			copy(p[:origLen], raw[:origLen])
-			return origLen, addr, nil
+			copied := copy(p, out)
+			return copied, addr, nil
 		}
 	}
 }

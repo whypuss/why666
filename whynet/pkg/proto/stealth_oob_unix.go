@@ -47,6 +47,29 @@ func (o *oobStealthPacketConn) SyscallConn() (syscall.RawConn, error) {
 }
 
 func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
+	// Drain any zero-delay FEC-recovered QUIC packets first.
+	if o.recoveredCount.Load() > 0 {
+		valid := 0
+		for valid < len(ms) {
+			rec, ok := o.popRecovered()
+			if !ok {
+				break
+			}
+			if len(ms[valid].Buffers) == 0 {
+				continue
+			}
+			n := copy(ms[valid].Buffers[0], rec.data)
+			ms[valid].N = n
+			ms[valid].NN = 0
+			ms[valid].Flags = 0
+			ms[valid].Addr = rec.addr
+			valid++
+		}
+		if valid > 0 {
+			return valid, nil
+		}
+	}
+
 	for {
 		n, err := o.bc.ReadBatch(ms, flags)
 		if n == 0 || err != nil {
@@ -66,40 +89,55 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 				// Unauthenticated / replayed UDP probe -> silent drop!
 				continue
 			}
-			if o.handleControlPacket(buf[:origLen], ms[i].Addr) {
+			out, emit := o.processDecodedPacket(buf[:origLen], ms[i].Addr, 0)
+			if !emit {
 				continue
 			}
-			ms[i].N = origLen
+			outLen := len(out)
 			if valid != i {
 				// Copy into ms[valid].Buffers[0] without swapping slice pointers so
 				// quic-go's parallel c.buffers[idx] pool tracking stays 100% aligned!
-				copy(ms[valid].Buffers[0][:origLen], buf[:origLen])
+				outLen = copy(ms[valid].Buffers[0], out)
 				copy(ms[valid].OOB[:ms[i].NN], ms[i].OOB[:ms[i].NN])
-				ms[valid].N = origLen
+				ms[valid].N = outLen
 				ms[valid].NN = ms[i].NN
 				ms[valid].Flags = ms[i].Flags
 				ms[valid].Addr = ms[i].Addr
+			} else {
+				if outLen > 0 && &out[0] != &buf[0] {
+					outLen = copy(buf, out)
+				}
+				ms[i].N = outLen
 			}
 			valid++
 		}
 		if valid > 0 {
 			return valid, nil
 		}
-		// All packets in this batch were invalid probes; read next batch.
+		// All packets in this batch were invalid probes or control/parity frames; read next batch.
 	}
 }
 
 func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
+	if rec, ok := o.popRecovered(); ok {
+		ua, _ := rec.addr.(*net.UDPAddr)
+		return copy(b, rec.data), 0, 0, ua, nil
+	}
 	for {
 		n, oobn, flags, addr, err := o.udp.ReadMsgUDP(b, oob)
 		if err != nil {
 			return 0, 0, 0, addr, err
 		}
 		if origLen, ok := o.decodePacketInPlace(b[:n]); ok {
-			if o.handleControlPacket(b[:origLen], addr) {
+			out, emit := o.processDecodedPacket(b[:origLen], addr, 0)
+			if !emit {
 				continue
 			}
-			return origLen, oobn, flags, addr, nil
+			outLen := len(out)
+			if outLen > 0 && &out[0] != &b[0] {
+				outLen = copy(b, out)
+			}
+			return outLen, oobn, flags, addr, nil
 		}
 	}
 }
@@ -110,6 +148,28 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 	}
 	var oobStack [128]byte
 	gsoSize, newOOB := rewriteGSOSegment(oob, oobStack[:], StealthUDPHeaderSize)
+
+	// When Extreme-Loss Packet FEC (>=10% loss) or sub-MTU blackhole fragmentation is active,
+	// route segments through StealthPacketConn.WriteTo so FEC & fragmentation apply uniformly.
+	// On clean & moderate links (<10% loss, 99.9% of time), full kernel GSO stays 100% untouched!
+	if o.shouldBypassGSO(addr) {
+		if gsoSize > 0 {
+			segSize := int(gsoSize)
+			for off := 0; off < len(b); off += segSize {
+				end := off + segSize
+				if end > len(b) {
+					end = len(b)
+				}
+				if _, err := o.StealthPacketConn.WriteTo(b[off:end], addr); err != nil {
+					return 0, 0, err
+				}
+			}
+			return len(b), 0, nil
+		}
+		n, err := o.StealthPacketConn.WriteTo(b, addr)
+		return n, 0, err
+	}
+
 	if gsoSize > 0 {
 		// Kernel UDP_SEGMENT GSO burst: wrap each gsoSize 1-RTT segment with its own
 		// 19B stealth header (no tail padding), producing uniform (gsoSize+19) segments

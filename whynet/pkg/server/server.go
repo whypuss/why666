@@ -307,7 +307,9 @@ func (s *Server) Close() error {
 	if s.quicLn != nil {
 		_ = s.quicLn.Close()
 	}
-	if s.udpRawPC != nil {
+	if s.stealthPC != nil {
+		_ = s.stealthPC.Close()
+	} else if s.udpRawPC != nil {
 		_ = s.udpRawPC.Close()
 	}
 	s.sessMu.Lock()
@@ -712,9 +714,13 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	}
 
 	clientFEC := (f.Flags & proto.FlagDatagramFEC) != 0
+	clientPktFEC := (f.Flags & proto.FlagPacketFEC) != 0
 	ackFlags := proto.FlagPadded
 	if clientFEC {
 		ackFlags |= proto.FlagDatagramFEC
+	}
+	if clientPktFEC {
+		ackFlags |= proto.FlagPacketFEC
 	}
 	ackPad := 32 + proto.RandIntn(97)
 	ack := &proto.Frame{
@@ -738,14 +744,14 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	if clientFEC {
 		lane.EnableDatagramFEC(true)
 	}
+	peerAddr := qconn.RemoteAddr()
+	if clientPktFEC && s.stealthPC != nil {
+		proto.SetStealthPeerPacketFEC(s.stealthPC, peerAddr, true)
+	}
 	transport.ApplyWhyUDPCongestionWithLoss(qconn, paceMbps, func(loss float64) {
 		lane.SetLossRate(loss)
-		// On single-user personal VPS, also feed server->client Tail-Loss Guard cleanly.
-		s.sessMu.Lock()
-		nSess := len(s.sessions)
-		s.sessMu.Unlock()
-		if nSess <= 1 && s.stealthPC != nil {
-			proto.SetStealthLossRate(s.stealthPC, loss)
+		if s.stealthPC != nil {
+			proto.SetStealthPeerLossRate(s.stealthPC, peerAddr, loss)
 		}
 	})
 	ss.sess.AttachLane(lane)
@@ -754,6 +760,11 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 }
 
 func (s *Server) acceptNativeQUICStreams(qconn *quic.Conn, lane *transport.Lane) {
+	defer func() {
+		if s.stealthPC != nil {
+			proto.RemoveStealthPeer(s.stealthPC, qconn.RemoteAddr())
+		}
+	}()
 	for {
 		stream, err := qconn.AcceptStream(s.ctx)
 		if err != nil {

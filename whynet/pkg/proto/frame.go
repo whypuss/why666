@@ -49,6 +49,7 @@ const (
 	FlagEOF         byte = 0x04 // Stream EOF hint
 	FlagPadded      byte = 0x08 // Payload carries [2B padLen][realPayload][padLen random bytes]
 	FlagDatagramFEC byte = 0x10 // Negotiated on TypeHello/TypeHelloAck: enables Adaptive GF(256) Datagram FEC
+	FlagPacketFEC   byte = 0x20 // Negotiated on TypeHello/TypeHelloAck: enables Extreme-Loss QUIC Packet FEC (>=10% loss)
 )
 
 // Address encoding types (SOCKS5 compatible).
