@@ -29,15 +29,23 @@ const (
 	// [1B QUIC-like short header][8B salt][8B MAC tag][2B masked orig length].
 	StealthUDPHeaderSize = 19
 
-	// MaxStealthUDPPacketSize caps outer UDP payload at 1350B (staying strictly <= 1400B
-	// with IPv4/IPv6+UDP headers to prevent fragmentation on 4G/5G/PPPoE links).
+	// MaxStealthUDPPacketSize caps outer UDP payload for Long-Header Initial tail-padding
+	// (staying <= 1350B so Initial handshakes never fragment on narrow 4G/5G/PPPoE links).
 	MaxStealthUDPPacketSize = 1350
+
+	// MaxInnerQUICPacketSize caps 1-RTT QUIC payloads at 1432B so outer wire size
+	// (1432 + 19 = 1451B) fits inside BOTH quic-go's 1452B receive buffer AND 1500B
+	// IPv4/IPv6 Ethernet MTU (1451 + 48 IPv6/UDP = 1499B <= 1500B). Oversized DPLPMTUD
+	// probes (>1432B) are dropped locally so quic-go converges automatically at 1432B.
+	MaxInnerQUICPacketSize = 1432
+	MaxOuterUDPPacketSize  = MaxInnerQUICPacketSize + StealthUDPHeaderSize // 1451B
 
 	// StealthCtrlPrefix marks authenticated internal StealthPacketConn control datagrams
 	// (0x00 is guaranteed non-QUIC because RFC 9000 Fixed Bit 0x40 is always 1).
 	StealthCtrlPrefix    byte = 0x00
-	StealthCtrlECMPReq   byte = 0x01 // [0x00][0x01][8B clientNonce]
+	StealthCtrlECMPReq   byte = 0x01 // [0x00][0x01][8B clientNonce][4B authBucket][0..48B random pad]
 	StealthCtrlECMPReply byte = 0x02 // [0x00][0x02][8B clientNonce]
+	maxStealthPeers           = 4096
 
 	// TailDupMaxPayload caps the Adaptive QUIC Tail-Loss Guard so only small packets
 	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=6% loss.
@@ -411,15 +419,16 @@ var gsoBufPool = sync.Pool{
 //  4. On the server, ANY unauthenticated or replayed UDP probe is SILENTLY DROPPED
 //     before ever reaching quic-go, defeating active UDP/QUIC probing completely.
 type stealthPeer struct {
-	addr      net.Addr
-	lossBits  atomic.Uint64
-	safeWire  atomic.Int32
-	fecEn     atomic.Bool
-	fecActive atomic.Bool // lock-free mirror of fecEnc.IsActive()
-	workFlag  atomic.Bool // true iff loss >= TailDupLossThreshold or safeWire > 0
-	mu        sync.Mutex
-	fecEnc    *PacketFECEncoder
-	fecDec    *PacketFECDecoder
+	addr         net.Addr
+	lossBits     atomic.Uint64
+	safeWire     atomic.Int32
+	fecEn        atomic.Bool
+	fecActive    atomic.Bool // lock-free mirror of fecEnc.IsActive()
+	workFlag     atomic.Bool // true iff loss >= TailDupLossThreshold or safeWire > 0
+	lastSeenNano atomic.Int64
+	mu           sync.Mutex
+	fecEnc       *PacketFECEncoder
+	fecDec       *PacketFECDecoder
 }
 
 type recoveredPkt struct {
@@ -665,10 +674,12 @@ func (s *StealthPacketConn) FragSentCount() uint64 {
 
 func (s *StealthPacketConn) getOrCreatePeer(addr net.Addr) *stealthPeer {
 	key := addr.String()
+	now := time.Now().UnixNano()
 	s.peersMu.RLock()
 	p := s.peers[key]
 	s.peersMu.RUnlock()
 	if p != nil {
+		p.lastSeenNano.Store(now)
 		return p
 	}
 	s.peersMu.Lock()
@@ -677,12 +688,74 @@ func (s *StealthPacketConn) getOrCreatePeer(addr net.Addr) *stealthPeer {
 	}
 	p = s.peers[key]
 	if p == nil {
+		if len(s.peers) >= maxStealthPeers {
+			// Evict stale entries before accepting a new peer (prevents unbounded growth on NAT rebind).
+			cutoff := now - int64(2*time.Minute)
+			for k, existing := range s.peers {
+				if existing.lastSeenNano.Load() < cutoff {
+					s.evictPeerLocked(k, existing)
+				}
+			}
+			if len(s.peers) >= maxStealthPeers {
+				for k, existing := range s.peers {
+					s.evictPeerLocked(k, existing)
+					break
+				}
+			}
+		}
 		p = &stealthPeer{addr: addr}
+		p.lastSeenNano.Store(now)
 		s.peers[key] = p
 		s.hasPeers.Store(true)
+	} else {
+		p.lastSeenNano.Store(now)
 	}
 	s.peersMu.Unlock()
 	return p
+}
+
+func (s *StealthPacketConn) evictPeerLocked(key string, p *stealthPeer) {
+	if p.workFlag.CompareAndSwap(true, false) {
+		s.peerActiveCount.Add(-1)
+	}
+	p.mu.Lock()
+	if p.fecEnc != nil {
+		p.fecEnc.Close()
+	}
+	p.mu.Unlock()
+	delete(s.peers, key)
+}
+
+// ReapStalePeers evicts server per-peer entries idle longer than maxIdle (fixes NAT rebind leaks).
+func (s *StealthPacketConn) ReapStalePeers(maxIdle time.Duration) int {
+	if s == nil || !s.isServer || !s.hasPeers.Load() {
+		return 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = 2 * time.Minute
+	}
+	cutoff := time.Now().Add(-maxIdle).UnixNano()
+	reaped := 0
+	s.peersMu.Lock()
+	for k, p := range s.peers {
+		if p.lastSeenNano.Load() < cutoff {
+			s.evictPeerLocked(k, p)
+			reaped++
+		}
+	}
+	if len(s.peers) == 0 {
+		s.hasPeers.Store(false)
+	}
+	s.peersMu.Unlock()
+	return reaped
+}
+
+// ReapStealthPeers reaps idle per-peer states on any wrapped server StealthPacketConn.
+func ReapStealthPeers(pc net.PacketConn, maxIdle time.Duration) int {
+	if s := unwrapStealthCore(pc); s != nil {
+		return s.ReapStalePeers(maxIdle)
+	}
+	return 0
 }
 
 func (s *StealthPacketConn) lookupPeer(addr net.Addr) *stealthPeer {
@@ -940,7 +1013,7 @@ func newStealthPacketConnCore(base net.PacketConn, token string, isServer bool) 
 		sizeProbeCh: make(chan sizeProbeEcho, 16),
 	}
 	if isServer {
-		s.replay = NewReplayCache(5*time.Minute, 65536)
+		s.replay = NewReplayCache(10*time.Minute, 65536)
 	}
 	_, _ = io.ReadFull(rand.Reader, s.bootPrefix[:])
 	_, _ = io.ReadFull(rand.Reader, s.bootMask[:])
@@ -984,11 +1057,32 @@ func (s *StealthPacketConn) keystreamBlock(hdrByte byte, salt [8]byte, totalLen 
 	return blake2b.Sum256(in[:])
 }
 
-// encodePacket writes a WhyNet v3 Turbo stealth UDP packet into dst (which must have
+// ctrlPayloadTag computes an Encrypt-then-MAC 8-byte keyed BLAKE2b-256 tag over the
+// entire masked control/frag/FEC packet, closing bit-flip tampering on 0x00 control frames
+// while adding ZERO overhead to normal QUIC 1-RTT bulk traffic.
+func (s *StealthPacketConn) ctrlPayloadTag(hdrByte byte, salt [8]byte, totalLen int, encLen uint16, maskedPayload []byte) [8]byte {
+	h, _ := blake2b.New256(s.key[:])
+	var hdr [14]byte
+	hdr[0] = 'C'
+	hdr[1] = hdrByte
+	copy(hdr[2:10], salt[:])
+	binary.BigEndian.PutUint16(hdr[10:12], uint16(totalLen))
+	binary.BigEndian.PutUint16(hdr[12:14], encLen)
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write(maskedPayload)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var tag [8]byte
+	copy(tag[:], sum[:8])
+	return tag
+}
+
+// encodePacket writes a WhyNet v4 stealth UDP packet into dst (which must have
 // capacity >= StealthUDPHeaderSize + len(p) + 64) and returns the total written length.
 func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 	salt := s.nextSalt()
 	isLongHeader := (p[0] & 0x80) != 0
+	isCtrl := p[0] == StealthCtrlPrefix
 
 	padLen := 0
 	if isLongHeader && allowPad {
@@ -1013,14 +1107,13 @@ func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 
 	// Single-pass BLAKE2b-256: derives length mask + 22B header mask + 8B MAC tag!
 	ks0 := s.keystreamBlock(hdrByte, salt, totalLen, 0)
-	copy(out[9:17], ks0[24:32])
 	encLen := uint16(len(p)) ^ binary.BigEndian.Uint16(ks0[0:2])
 	binary.BigEndian.PutUint16(out[17:19], encLen)
 
 	dstPayload := out[StealthUDPHeaderSize : StealthUDPHeaderSize+len(p)]
 	copy(dstPayload, p)
 
-	if isLongHeader {
+	if isLongHeader || isCtrl {
 		n := len(dstPayload)
 		first := 22
 		if first > n {
@@ -1043,17 +1136,25 @@ func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 			}
 			off = lim
 		}
-		padDst := out[StealthUDPHeaderSize+len(p):]
-		poff := 0
-		for poff < len(padDst) {
-			ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
-			blk++
-			copied := copy(padDst[poff:], ks[:])
-			poff += copied
+		if isLongHeader {
+			padDst := out[StealthUDPHeaderSize+len(p):]
+			poff := 0
+			for poff < len(padDst) {
+				ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
+				blk++
+				copied := copy(padDst[poff:], ks[:])
+				poff += copied
+			}
+			copy(out[9:17], ks0[24:32])
+		} else {
+			// Full-payload Encrypt-then-MAC for 0x00 control/frag/FEC frames!
+			tag := s.ctrlPayloadTag(hdrByte, salt, totalLen, encLen, dstPayload)
+			copy(out[9:17], tag[:])
 		}
 	} else {
 		// 1-RTT bulk packet: mask only first 22 bytes (QUIC header/DCID/PN);
 		// payload is already AEAD-encrypted by QUIC TLS 1.3.
+		copy(out[9:17], ks0[24:32])
 		lim := 22
 		if lim > len(dstPayload) {
 			lim = len(dstPayload)
@@ -1079,29 +1180,50 @@ func (s *StealthPacketConn) decodePacketInPlace(raw []byte) (int, bool) {
 	encLen := binary.BigEndian.Uint16(raw[17:19])
 
 	ks0 := s.keystreamBlock(hdrByte, salt, n, 0)
-	if subtle.ConstantTimeCompare(gotTag, ks0[24:32]) != 1 {
-		// Unauthenticated UDP probe -> silent drop!
-		return 0, false
-	}
 	origLen := int(encLen ^ binary.BigEndian.Uint16(ks0[0:2]))
 	if origLen <= 0 || StealthUDPHeaderSize+origLen > n {
 		return 0, false
 	}
 
 	firstByte := raw[StealthUDPHeaderSize] ^ ks0[2]
+	isCtrl := firstByte == StealthCtrlPrefix
 	isLongHeader := (firstByte & 0x80) != 0
-	isFragPart0 := firstByte == StealthCtrlPrefix && origLen >= stealthFragHeaderSize &&
-		(raw[StealthUDPHeaderSize+1]^ks0[3]) == StealthCtrlFrag &&
-		(raw[StealthUDPHeaderSize+4]^ks0[6]) == 0
-	if s.isServer && (isLongHeader || isFragPart0) {
-		if !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
+
+	if isCtrl {
+		// Verify full-payload Encrypt-then-MAC BEFORE unmasking or accepting any 0x00 control frame!
+		expTag := s.ctrlPayloadTag(hdrByte, salt, n, encLen, raw[StealthUDPHeaderSize:StealthUDPHeaderSize+origLen])
+		if subtle.ConstantTimeCompare(gotTag, expTag[:]) != 1 {
+			return 0, false
+		}
+	} else {
+		if subtle.ConstantTimeCompare(gotTag, ks0[24:32]) != 1 {
+			// Unauthenticated UDP probe -> silent drop!
+			return 0, false
+		}
+	}
+
+	if s.isServer {
+		needReplayCheck := isLongHeader
+		if isCtrl && origLen >= 2 {
+			subType := raw[StealthUDPHeaderSize+1] ^ ks0[3]
+			switch subType {
+			case StealthCtrlECMPReq, StealthCtrlSizeReq, StealthCtrlMTUHint:
+				// Defeat Replay Oracle on all server-echoing or state-mutating control frames!
+				needReplayCheck = true
+			case StealthCtrlFrag:
+				if origLen >= stealthFragHeaderSize && (raw[StealthUDPHeaderSize+4]^ks0[6]) == 0 {
+					needReplayCheck = true
+				}
+			}
+		}
+		if needReplayCheck && !s.replay.CheckAndAdd(salt[:], time.Now().Unix()) {
 			return 0, false
 		}
 	}
 
 	// Shift payload in-place to raw[:origLen] (memmove-safe overlap in Go copy).
 	copy(raw[:origLen], raw[StealthUDPHeaderSize:StealthUDPHeaderSize+origLen])
-	if isLongHeader {
+	if isLongHeader || isCtrl {
 		first := 22
 		if first > origLen {
 			first = origLen
@@ -1277,6 +1399,13 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		s.clientRAddr.Store(addr)
 	}
 
+	// DPLPMTUD safety guard: when outer packet would exceed 1451B (which overflows
+	// quic-go's 1452B receive buffer or 1500B IPv6 MTU), drop oversized DPLPMTUD probes
+	// locally so quic-go's mtuFinder converges cleanly at 1432B inner / 1451B outer!
+	if p[0] != StealthCtrlPrefix && len(p) > MaxInnerQUICPacketSize && s.safeWireFor(addr) == 0 {
+		return len(p), nil
+	}
+
 	loss, fecEnc := s.peerLossAndFEC(addr)
 	isQUIC1RTT := (p[0]&0x80) == 0 && p[0] != StealthCtrlPrefix
 
@@ -1350,7 +1479,16 @@ func (s *StealthPacketConn) processDecodedPacket(payload []byte, addr net.Addr, 
 
 	switch payload[1] {
 	case StealthCtrlECMPReq:
-		if s.isServer && len(payload) >= 10 && len(payload) <= 64 {
+		if s.isServer && len(payload) >= 14 && len(payload) <= 96 {
+			reqBucket := int64(binary.BigEndian.Uint32(payload[10:14]))
+			curBucket := CurrentAuthBucket(time.Now())
+			skew := reqBucket - curBucket
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > 20 { // Reject stale probes outside ±10 min (anti-replay beyond cache TTL)
+				return nil, false
+			}
 			var reply [10]byte
 			reply[0] = StealthCtrlPrefix
 			reply[1] = StealthCtrlECMPReply
@@ -1365,6 +1503,15 @@ func (s *StealthPacketConn) processDecodedPacket(payload []byte, addr net.Addr, 
 
 	case StealthCtrlSizeReq:
 		if s.isServer && len(payload) >= stealthSizeCtrlHeader {
+			reqBucket := int64(binary.BigEndian.Uint32(payload[12:16]))
+			curBucket := CurrentAuthBucket(time.Now())
+			skew := reqBucket - curBucket
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > 20 {
+				return nil, false
+			}
 			nonce := binary.BigEndian.Uint64(payload[2:10])
 			targetWire := int(binary.BigEndian.Uint16(payload[10:12]))
 			if targetWire >= StealthUDPHeaderSize+stealthSizeCtrlHeader && targetWire <= MaxStealthUDPPacketSize {
@@ -1387,6 +1534,15 @@ func (s *StealthPacketConn) processDecodedPacket(payload []byte, addr net.Addr, 
 
 	case StealthCtrlMTUHint:
 		if s.isServer && len(payload) >= stealthMTUHintSize && addr != nil {
+			reqBucket := int64(binary.BigEndian.Uint32(payload[4:8]))
+			curBucket := CurrentAuthBucket(time.Now())
+			skew := reqBucket - curBucket
+			if skew < 0 {
+				skew = -skew
+			}
+			if skew > 20 {
+				return nil, false
+			}
 			safeWire := int(binary.BigEndian.Uint16(payload[2:4]))
 			if safeWire == 0 {
 				if p := s.lookupPeer(addr); p != nil {
@@ -1438,8 +1594,8 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		n := copy(p, rec.data)
 		return n, rec.addr, nil
 	}
-	if len(p) >= MaxStealthUDPPacketSize+64 {
-		// Zero-pool in-place fast path!
+	if len(p) >= MaxOuterUDPPacketSize {
+		// Zero-pool in-place fast path (matches both quic-go v0.52 1452B & v0.66 1472B buffers)!
 		for {
 			n, addr, err := s.PacketConn.ReadFrom(p)
 			if err != nil {

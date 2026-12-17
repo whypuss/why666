@@ -47,9 +47,10 @@ type Lane struct {
 	bw       *bufio.Writer  // 128 KiB coalescing writer for WhyTLS (eliminates 16KB+21B TLS record tail fragments)
 	quicConn  *quic.Conn     // Optional: non-nil for WhyUDP/QUIC lanes (enables native multi-stream & RFC 9221 Datagrams)
 	pktConn   net.PacketConn // Optional: owned client UDP PacketConn closed on lane teardown
-	stealthPC net.PacketConn // Optional: StealthPacketConn receiving live WhyBBRv3.5 loss updates for Tail-Loss Guard
-	fecEnc    *proto.DatagramFECEncoder
-	fecDec    *proto.DatagramFECDecoder
+	stealthPC net.PacketConn // Optional: StealthPacketConn receiving live loss updates
+	fecMu     sync.Mutex
+	fecEnc    atomic.Pointer[proto.DatagramFECEncoder]
+	fecDec    atomic.Pointer[proto.DatagramFECDecoder]
 
 	writeMu sync.Mutex
 
@@ -79,10 +80,6 @@ func NewLane(kind LaneKind, rwc io.ReadWriteCloser, qconn *quic.Conn) *Lane {
 	}
 	if kind == LaneTLS {
 		l.bw = bufio.NewWriterSize(rwc, 128*1024)
-	}
-	if kind == LaneUDP && qconn != nil {
-		l.fecEnc = proto.NewDatagramFECEncoder(l.sendRawDatagram)
-		l.fecDec = proto.NewDatagramFECDecoder()
 	}
 	l.healthy.Store(true)
 	if kind == LaneUDP {
@@ -166,20 +163,43 @@ func (l *Lane) SetStealthPacketConn(pc net.PacketConn) {
 }
 
 // EnableDatagramFEC toggles Adaptive GF(256) Datagram FEC once both peers negotiate FlagDatagramFEC.
+// Lazily allocated so clean links carry zero Datagram FEC memory overhead.
 func (l *Lane) EnableDatagramFEC(on bool) {
-	if l != nil && l.fecEnc != nil {
-		l.fecEnc.SetEnabled(on)
+	if l == nil || l.quicConn == nil {
+		return
+	}
+	if !on {
+		if enc := l.fecEnc.Load(); enc != nil {
+			enc.SetEnabled(false)
+		}
+		return
+	}
+	l.fecMu.Lock()
+	enc := l.fecEnc.Load()
+	if enc == nil && !l.closed.Load() {
+		enc = proto.NewDatagramFECEncoder(l.sendRawDatagram)
+		l.fecEnc.Store(enc)
+	}
+	l.fecMu.Unlock()
+	if enc != nil {
+		enc.SetEnabled(true)
 	}
 }
 
-// SetLossRate feeds live verified random channel loss from WhyBBRv3.5 into both
-// Adaptive Datagram FEC and the StealthPacketConn QUIC Tail-Loss Guard.
+// EnablePacketFEC toggles Extreme-Loss QUIC Packet FEC on this lane's StealthPacketConn.
+func (l *Lane) EnablePacketFEC(on bool) {
+	if l != nil && l.stealthPC != nil {
+		proto.SetStealthPacketFEC(l.stealthPC, on)
+	}
+}
+
+// SetLossRate feeds live verified random channel loss into Datagram FEC and Tail-Loss Guard.
 func (l *Lane) SetLossRate(loss float64) {
 	if l == nil {
 		return
 	}
-	if l.fecEnc != nil {
-		l.fecEnc.SetLossRate(loss)
+	if enc := l.fecEnc.Load(); enc != nil {
+		enc.SetLossRate(loss)
 	}
 	if l.stealthPC != nil {
 		proto.SetStealthLossRate(l.stealthPC, loss)
@@ -194,8 +214,8 @@ func (l *Lane) Close() error {
 		return nil
 	}
 	l.healthy.Store(false)
-	if l.fecEnc != nil {
-		l.fecEnc.Close()
+	if enc := l.fecEnc.Load(); enc != nil {
+		enc.Close()
 	}
 	err := l.rwc.Close()
 	if l.quicConn != nil {
@@ -396,17 +416,30 @@ func (l *Lane) SendDatagram(b []byte) error {
 	if !l.IsHealthy() || l.quicConn == nil {
 		return io.ErrClosedPipe
 	}
-	if l.fecEnc != nil {
-		return l.fecEnc.Send(b)
+	if enc := l.fecEnc.Load(); enc != nil {
+		return enc.Send(b)
 	}
 	return l.sendRawDatagram(b)
 }
 
 // DecodeDatagram decodes a received QUIC datagram (passing plain datagrams straight through
-// or reconstructing lost packets via Adaptive GF(256) FEC).
+// or lazily initializing the GF(256) decoder only if a FEC-tagged datagram arrives).
 func (l *Lane) DecodeDatagram(raw []byte) [][]byte {
-	if l != nil && l.fecDec != nil {
-		return l.fecDec.Decode(raw)
+	if l == nil || len(raw) == 0 {
+		return [][]byte{raw}
+	}
+	if dec := l.fecDec.Load(); dec != nil {
+		return dec.Decode(raw)
+	}
+	if proto.IsDatagramFECPacket(raw) {
+		l.fecMu.Lock()
+		dec := l.fecDec.Load()
+		if dec == nil {
+			dec = proto.NewDatagramFECDecoder()
+			l.fecDec.Store(dec)
+		}
+		l.fecMu.Unlock()
+		return dec.Decode(raw)
 	}
 	return [][]byte{raw}
 }
@@ -464,7 +497,7 @@ func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(fl
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1320)
+	const initMSS = congestion.ByteCount(1252)
 	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
 	if ccEnv == "cubic" {
 		// Leave quic-go's built-in Cubic active.
@@ -538,8 +571,8 @@ func DefaultQUICConfig() *quic.Config {
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 45 * time.Second,
 		KeepAlivePeriod:                15 * time.Second,
-		InitialPacketSize:              1320,
-		DisablePathMTUDiscovery:        true,
+		InitialPacketSize:              1252,
+		DisablePathMTUDiscovery:        false,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(streamWin),
 		MaxStreamReceiveWindow:         uint64(maxStreamWin),

@@ -535,9 +535,14 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		return rawUDP, udpAddr, nil
 	}
 
-	numPaths := proto.DefaultECMPProbePaths
-	if transport.LowMemory() {
-		numPaths = 2
+	// Default: direct 0ms QUIC Initial (zero startup RTT penalty & zero 3-port probe fingerprint).
+	// Opt-in multi-port ECMP racing via WHYNET_ECMP=3.
+	numPaths := 1
+	if strings.TrimSpace(os.Getenv("WHYNET_ECMP")) == "3" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_ECMP")), "true") {
+		numPaths = proto.DefaultECMPProbePaths
+		if transport.LowMemory() {
+			numPaths = 2
+		}
 	}
 	basePC, stealthPC, raddr, ecmpRTT, err := proto.SelectBestECMPUDP(ctx, numPaths, c.cfg.Token, openUDP)
 	if err != nil {
@@ -559,7 +564,7 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 
 	dialCtx := ctx
 	var cancelFirst context.CancelFunc
-	if ecmpRTT > 0 && !hasCachedWire {
+	if !hasCachedWire {
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= 5*time.Second {
 			dialCtx, cancelFirst = context.WithTimeout(ctx, 4*time.Second)
 		}
@@ -568,10 +573,14 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 	if cancelFirst != nil {
 		cancelFirst()
 	}
-	// Passive Size-Blackhole Self-Healing: if tiny 29B ECMP UDP probes succeeded yet
-	// 1320B QUIC Initial timed out, quietly probe 3 stepped wire sizes and self-heal.
-	if err != nil && ecmpRTT > 0 && ctx.Err() == nil {
-		if safeWire, ok := proto.ProbeSafeWireSize(ctx, stealthPC, raddr, proto.DialBlackholeSizeSteps, ecmpRTT, true); ok && safeWire < proto.MaxStealthUDPPacketSize {
+	// Passive Size-Blackhole Self-Healing: if 1252B QUIC Initial timed out, quietly
+	// probe stepped wire sizes and self-heal if the server responds on smaller sizes.
+	if err != nil && ctx.Err() == nil && !hasCachedWire {
+		probeRTT := ecmpRTT
+		if probeRTT <= 0 {
+			probeRTT = 150 * time.Millisecond
+		}
+		if safeWire, ok := proto.ProbeSafeWireSize(ctx, stealthPC, raddr, proto.DialBlackholeSizeSteps, probeRTT, true); ok && safeWire < proto.MaxStealthUDPPacketSize {
 			proto.DefaultMTUPathCache.Store(raddr.String(), safeWire)
 			proto.SetStealthMaxSafeWire(stealthPC, safeWire)
 			proto.SendMTUHint(stealthPC, raddr, safeWire)
@@ -601,36 +610,30 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		DownMbps:   c.cfg.DownMbps,
 	}
 
+	helloFlags := uint8(proto.FlagPadded)
+	if os.Getenv("WHYNET_FEC") == "1" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "bbr3") {
+		helloFlags |= proto.FlagDatagramFEC | proto.FlagPacketFEC
+	}
 	helloPad := 32 + proto.RandIntn(97)
-	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
+	_ = stream.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	if err := proto.WriteFrame(stream, &proto.Frame{
 		Version: proto.Version2,
 		Type:    proto.TypeHello,
-		Flags:   proto.FlagPadded | proto.FlagDatagramFEC | proto.FlagPacketFEC,
+		Flags:   helloFlags,
 		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
 		_ = stealthPC.Close()
 		return err
 	}
-	ack, err := proto.ReadFrame(stream)
-	_ = stream.SetDeadline(time.Time{})
-	if err != nil || ack.Type != proto.TypeHelloAck {
-		_ = qconn.CloseWithError(0, "")
-		_ = stealthPC.Close()
-		return errors.New("quic hello authentication rejected")
-	}
+	_ = stream.SetWriteDeadline(time.Time{})
 
+	// Pipelined 0-Extra-RTT WhyUDP: attach immediately after writing TypeHello on Stream 0!
+	// TypeHelloAck is consumed asynchronously by Session.readLoop (saving 1 full RTT on connect).
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
 	lane.SetPacketConn(stealthPC)
 	_ = basePC // closed transitively by stealthPC.Close()
 	lane.SetStealthPacketConn(stealthPC)
-	if ack.Flags&proto.FlagDatagramFEC != 0 {
-		lane.EnableDatagramFEC(true)
-	}
-	if ack.Flags&proto.FlagPacketFEC != 0 {
-		proto.SetStealthPacketFEC(stealthPC, true)
-	}
 	transport.ApplyWhyUDPCongestionWithLoss(qconn, c.cfg.UpMbps, lane.SetLossRate)
 	c.session.AttachLane(lane)
 	return nil

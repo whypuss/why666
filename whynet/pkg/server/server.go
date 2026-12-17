@@ -382,6 +382,9 @@ func (s *Server) getOrCreateSession(id [proto.SessionIDSize]byte, mode proto.Mod
 				ss.lastEmpty = time.Now()
 			}
 			s.sessMu.Unlock()
+			if s.stealthPC != nil {
+				proto.ReapStealthPeers(s.stealthPC, 2*time.Minute)
+			}
 		},
 	)
 	ss.sess.SetPadProfile(proto.NewWhyTLSPadProfile(s.cfg.Token, id))
@@ -407,6 +410,9 @@ func (s *Server) reapSessionsLoop() {
 				}
 			}
 			s.sessMu.Unlock()
+			if s.stealthPC != nil {
+				proto.ReapStealthPeers(s.stealthPC, 2*time.Minute)
+			}
 		}
 	}
 }
@@ -686,17 +692,38 @@ func (s *Server) acceptQUICLoop() {
 }
 
 func (s *Server) handleQUICConn(qconn *quic.Conn) {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	stream, err := qconn.AcceptStream(ctx)
-	cancel()
-	if err != nil {
-		_ = qconn.CloseWithError(0, "")
-		return
-	}
+	// Pipelined 0-Extra-RTT WhyUDP support:
+	// Client writes TypeHello on Stream 0 and may immediately open proxy streams (Stream 4, 8, ...)
+	// in the same flight. Accept streams in a short loop until Stream 0 arrives so UDP reordering
+	// never breaks auth, while strictly gating all pending proxy streams until verifyHello passes!
+	const maxEarlyPendingStreams = 16
+	var ctrlStream *quic.Stream
+	var pendingStreams []*quic.Stream
 
-	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
-	f, err := proto.ReadFrame(stream)
-	_ = stream.SetReadDeadline(time.Time{})
+	acceptCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	for ctrlStream == nil {
+		st, err := qconn.AcceptStream(acceptCtx)
+		if err != nil {
+			cancel()
+			_ = qconn.CloseWithError(0, "")
+			return
+		}
+		if st.StreamID() == 0 {
+			ctrlStream = st
+			break
+		}
+		if len(pendingStreams) < maxEarlyPendingStreams {
+			pendingStreams = append(pendingStreams, st)
+		} else {
+			st.CancelRead(0)
+			_ = st.Close()
+		}
+	}
+	cancel()
+
+	_ = ctrlStream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	f, err := proto.ReadFrame(ctrlStream)
+	_ = ctrlStream.SetReadDeadline(time.Time{})
 	if err != nil || f.Type != proto.TypeHello {
 		_ = qconn.CloseWithError(0, "")
 		return
@@ -729,7 +756,7 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		Flags:   ackFlags,
 		Payload: proto.WrapPaddedPayload([]byte{0}, ackPad),
 	}
-	if err := proto.WriteFrame(stream, ack); err != nil {
+	if err := proto.WriteFrame(ctrlStream, ack); err != nil {
 		_ = qconn.CloseWithError(0, "")
 		return
 	}
@@ -740,7 +767,7 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	}
 
 	ss := s.getOrCreateSession(hello.SessionID, hello.Mode, hello.DownMbps)
-	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
+	lane := transport.NewLane(transport.LaneUDP, ctrlStream, qconn)
 	if clientFEC {
 		lane.EnableDatagramFEC(true)
 	}
@@ -756,6 +783,9 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	})
 	ss.sess.AttachLane(lane)
 
+	for _, pst := range pendingStreams {
+		go s.handleNativeQUICStream(pst, lane)
+	}
 	go s.acceptNativeQUICStreams(qconn, lane)
 }
 

@@ -265,9 +265,9 @@ func (s *Session) StartProbing(interval time.Duration) {
 
 			var nextWait, minIdle, silentTimeout time.Duration
 			if active {
-				nextWait = time.Duration(2500+proto.RandIntn(3000)) * time.Millisecond
-				minIdle = 2500 * time.Millisecond
-				silentTimeout = 10 * time.Second
+				nextWait = time.Duration(4000+proto.RandIntn(3000)) * time.Millisecond
+				minIdle = 4 * time.Second
+				silentTimeout = 12 * time.Second
 			} else {
 				nextWait = time.Duration(8000+proto.RandIntn(8000)) * time.Millisecond
 				minIdle = 7 * time.Second
@@ -961,7 +961,13 @@ func (s *Session) datagramReadLoop(lane *Lane) {
 func (s *Session) dispatchFrame(lane *Lane, f *proto.Frame) {
 	switch f.Type {
 	case proto.TypeHelloAck:
-		// Received pipelined WhyTLS HelloAck; liveness timestamp already updated by ReadFrame.
+		// Received pipelined WhyTLS / WhyUDP HelloAck; lazily activate negotiated FEC if requested.
+		if f.Flags&proto.FlagDatagramFEC != 0 {
+			lane.EnableDatagramFEC(true)
+		}
+		if f.Flags&proto.FlagPacketFEC != 0 {
+			lane.EnablePacketFEC(true)
+		}
 		return
 
 	case proto.TypePing:
