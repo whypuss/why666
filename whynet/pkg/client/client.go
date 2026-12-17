@@ -50,6 +50,11 @@ type Client struct {
 	cancel context.CancelFunc
 
 	session *transport.Session
+	vision  *proto.VisionPool
+
+	activeVision atomic.Int32
+	visionBytes  atomic.Uint64
+	bondStripe   atomic.Uint64
 
 	socksLn net.Listener
 	httpLn  net.Listener
@@ -107,6 +112,11 @@ func New(cfg *proto.ClientConfig, logger *log.Logger) (*Client, error) {
 		c.onLaneEnded,
 	)
 	c.session.SetPadProfile(proto.NewWhyTLSPadProfile(cfg.Token, sessID))
+	maxVisionIdle := 2
+	if transport.LowMemory() {
+		maxVisionIdle = 1
+	}
+	c.vision = proto.NewVisionPool(maxVisionIdle, c.dialRawWhyTLS)
 	return c, nil
 }
 
@@ -120,10 +130,82 @@ func (c *Client) SetListenUDP(fn ListenUDPFunc) {
 	c.listenUDPFn = fn
 }
 
-// DialTCP opens a proxied TCP stream (implementing net.Conn) over WhyUDP Native Multi-Stream or WhyTLS 1-to-1 Pool.
+// DialTCP opens a proxied TCP stream (implementing net.Conn) over WhyUDP Native Multi-Stream,
+// WhyTLS-Vision 0-RTT direct splice, or WhyTLS 1-to-1 Pool depending on Mode.
 func (c *Client) DialTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
+	return c.openTCPConn(ctx, targetAddr)
+}
+
+func (c *Client) openVisionTCP(ctx context.Context, targetAddr string, allowColdDial bool) (transport.ProxyConn, error) {
+	var conn net.Conn
+	if c.vision != nil {
+		conn = c.vision.Acquire()
+	}
+	if conn == nil {
+		if !allowColdDial {
+			return nil, errors.New("whynet vision pool empty")
+		}
+		var err error
+		conn, err = c.dialRawWhyTLS(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if c.vision != nil && !transport.LowMemory() && c.activeVision.Load() < 6 {
+		c.vision.Prewarm(c.ctx, 2)
+	}
+	c.activeVision.Add(1)
+	vc := proto.NewClientVisionConn(conn, nil, targetAddr, func(tx, rx uint64) {
+		c.visionBytes.Add(tx + rx)
+	})
+	vc.SetOnClose(func() {
+		c.activeVision.Add(-1)
+	})
+	return vc, nil
+}
+
+func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.ProxyConn, error) {
+	if c.cfg.Mode == proto.ModeRace {
+		return c.session.OpenTCPConn(ctx, targetAddr)
+	}
+
+	tlsSt, udpSt := c.session.LaneSnapshot()
+	// Strict WhyTLS mode or WhyUDP unavailable -> 0-RTT WhyTLS-Vision direct zero-framing splice!
+	if c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy {
+		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
+			return vc, nil
+		}
+		c.MaybeScaleWhyTLSPool()
+		return c.session.OpenTCPConn(ctx, targetAddr)
+	}
+
+	// ModeBond (Opt-in concurrent WhyUDP + WhyTLS-Vision dual-plane bonding):
+	if c.cfg.Mode == proto.ModeBond && tlsSt.Healthy {
+		activeUDP := c.session.ActiveStreamCount()
+		activeVis := int(c.activeVision.Load())
+		if activeUDP >= 1 && activeVis < 6 {
+			if c.vision != nil && c.vision.Len() > 0 && c.bondStripe.Add(1)%3 == 0 {
+				if vc, err := c.openVisionTCP(ctx, targetAddr, false); err == nil {
+					return vc, nil
+				}
+			} else if c.vision != nil && c.vision.Len() == 0 {
+				c.vision.Prewarm(c.ctx, 2)
+			}
+		}
+	}
+
 	c.MaybeScaleWhyTLSPool()
-	return c.session.OpenTCPConn(ctx, targetAddr)
+	st, err := c.session.OpenTCPConn(ctx, targetAddr)
+	if err == nil {
+		return st, nil
+	}
+	// Instant 0-RTT WhyTLS-Vision failover if WhyUDP failed (not context cancel).
+	if ctx.Err() == nil && c.cfg.Mode != proto.ModeTLS {
+		if vc, verr := c.openVisionTCP(ctx, targetAddr, true); verr == nil {
+			return vc, nil
+		}
+	}
+	return nil, err
 }
 
 // ListenPacket creates an in-process full-cone UDP relay net.PacketConn over WhyNet
@@ -298,6 +380,9 @@ connected:
 			c.onLaneEnded(transport.LaneUDP)
 		}
 	}
+	if c.vision != nil && (c.cfg.Mode == proto.ModeTLS || c.cfg.Mode == proto.ModeBond) {
+		c.vision.Prewarm(c.ctx, 2)
+	}
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
 	c.logger.Printf("[whynet-client] connected to tcp=%s udp=%s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
@@ -351,6 +436,28 @@ type bufferedTLSConn struct {
 
 func (b *bufferedTLSConn) Read(p []byte) (int, error) {
 	return b.br.Read(p)
+}
+
+// dialRawWhyTLS opens a Ghost-Gate-authenticated Chrome uTLS 1.3 connection ready for
+// 0-RTT WhyTLS-Vision (TypeVisionOpenTCP) with zero extra Hello round-trip.
+func (c *Client) dialRawWhyTLS(ctx context.Context) (net.Conn, error) {
+	var rawConn net.Conn
+	var err error
+	if c.dialTCPFn != nil {
+		rawConn, err = c.dialTCPFn(ctx, "tcp", c.cfg.Server)
+	} else {
+		rawDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 15 * time.Second}
+		rawConn, err = rawDialer.DialContext(ctx, "tcp", c.cfg.Server)
+	}
+	if err != nil {
+		return nil, err
+	}
+	conn, err := proto.DialWhyTLS(ctx, rawConn, c.cfg.SNI, c.cfg.Token, c.cfg.Insecure, c.cfg.PinSHA256)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (c *Client) dialAndAttachTLS(ctx context.Context) error {
@@ -530,6 +637,9 @@ func (c *Client) HTTPAddr() string {
 
 func (c *Client) Close() error {
 	c.cancel()
+	if c.vision != nil {
+		c.vision.CloseAll()
+	}
 	if c.socksLn != nil {
 		_ = c.socksLn.Close()
 	}
@@ -593,9 +703,8 @@ func (c *Client) handleSocks5(conn net.Conn) {
 
 	switch cmd {
 	case 0x01: // CONNECT (TCP)
-		c.MaybeScaleWhyTLSPool()
 		dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-		st, err := c.session.OpenTCPConn(dialCtx, targetAddr)
+		st, err := c.openTCPConn(dialCtx, targetAddr)
 		cancel()
 		if err != nil {
 			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -608,12 +717,16 @@ func (c *Client) handleSocks5(conn net.Conn) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(st, conn)
+			bp := clientCopyPool.Get().(*[]byte)
+			_, _ = io.CopyBuffer(st, conn, *bp)
+			clientCopyPool.Put(bp)
 			_ = st.CloseWrite()
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(conn, st)
+			bp := clientCopyPool.Get().(*[]byte)
+			_, _ = io.CopyBuffer(conn, st, *bp)
+			clientCopyPool.Put(bp)
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
@@ -780,9 +893,8 @@ func (c *Client) handleHTTP(conn net.Conn) {
 		}
 	}
 
-	c.MaybeScaleWhyTLSPool()
 	dialCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-	st, err := c.session.OpenTCPConn(dialCtx, target)
+	st, err := c.openTCPConn(dialCtx, target)
 	cancel()
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -803,12 +915,16 @@ func (c *Client) handleHTTP(conn net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(st, br)
+		bp := clientCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(st, br, *bp)
+		clientCopyPool.Put(bp)
 		_ = st.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, st)
+		bp := clientCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(conn, st, *bp)
+		clientCopyPool.Put(bp)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

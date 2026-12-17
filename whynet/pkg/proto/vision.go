@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -21,6 +23,8 @@ const (
 
 	// visionRawMarkerPad is the sentinel padLen (with dataLen==0) signaling switch to raw splice.
 	visionRawMarkerPad = 0xFFFF
+
+	visionIdleTTL = 55 * time.Second
 )
 
 // VisionConn wraps an authenticated WhyTLS 1-to-1 net.Conn:
@@ -50,6 +54,8 @@ type VisionConn struct {
 	rxRem   int // Remaining unread payload bytes in current shaped chunk
 	rxPad   int // Trailing padding bytes to discard after rxRem hits 0
 	onBytes func(tx, rx uint64)
+	onClose func()
+	closed  atomic.Bool
 }
 
 // NewServerVisionConn wraps an accepted WhyTLS connection after TypeVisionOpenTCP has been read.
@@ -310,9 +316,130 @@ func (v *VisionConn) Read(p []byte) (int, error) {
 	}
 }
 
+// SetOnClose registers a callback invoked once when the VisionConn closes.
+func (v *VisionConn) SetOnClose(fn func()) {
+	v.onClose = fn
+}
+
 func (v *VisionConn) CloseWrite() error {
 	if cw, ok := v.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+func (v *VisionConn) Close() error {
+	if v.closed.CompareAndSwap(false, true) && v.onClose != nil {
+		v.onClose()
+	}
+	return v.Conn.Close()
+}
+
+type visionIdleEntry struct {
+	conn      net.Conn
+	createdAt time.Time
+}
+
+// VisionPool maintains pre-warmed Ghost-Gate-authenticated WhyTLS TLS 1.3 connections
+// so WhyTLS-Vision streams launch in 0-RTT with zero extra handshake latency.
+type VisionPool struct {
+	mu      sync.Mutex
+	idle    []visionIdleEntry
+	maxIdle int
+	dialFn  func(ctx context.Context) (net.Conn, error)
+	dialing atomic.Int32
+	closed  atomic.Bool
+}
+
+// NewVisionPool constructs a bounded pool of pre-warmed WhyTLS connections.
+func NewVisionPool(maxIdle int, dialFn func(ctx context.Context) (net.Conn, error)) *VisionPool {
+	if maxIdle < 1 {
+		maxIdle = 1
+	}
+	return &VisionPool{
+		maxIdle: maxIdle,
+		dialFn:  dialFn,
+	}
+}
+
+func (p *VisionPool) pruneLocked() {
+	now := time.Now()
+	kept := p.idle[:0]
+	for _, e := range p.idle {
+		if now.Sub(e.createdAt) < visionIdleTTL {
+			kept = append(kept, e)
+		} else {
+			_ = e.conn.Close()
+		}
+	}
+	p.idle = kept
+}
+
+// Len returns the number of fresh idle connections currently ready in the pool.
+func (p *VisionPool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneLocked()
+	return len(p.idle)
+}
+
+// Acquire returns a fresh pre-warmed WhyTLS connection in 0ms, or nil if empty.
+func (p *VisionPool) Acquire() net.Conn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneLocked()
+	if len(p.idle) == 0 {
+		return nil
+	}
+	last := p.idle[len(p.idle)-1]
+	p.idle = p.idle[:len(p.idle)-1]
+	return last.conn
+}
+
+// Prewarm asynchronously dials up to target idle connections (capped by maxIdle).
+func (p *VisionPool) Prewarm(ctx context.Context, target int) {
+	if p.closed.Load() {
+		return
+	}
+	if target > p.maxIdle {
+		target = p.maxIdle
+	}
+	have := p.Len()
+	inFlight := int(p.dialing.Load())
+	need := target - (have + inFlight)
+	if need <= 0 {
+		return
+	}
+	for i := 0; i < need; i++ {
+		p.dialing.Add(1)
+		go func() {
+			defer p.dialing.Add(-1)
+			dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			conn, err := p.dialFn(dctx)
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.closed.Load() || len(p.idle) >= p.maxIdle {
+				p.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			p.idle = append(p.idle, visionIdleEntry{conn: conn, createdAt: time.Now()})
+			p.mu.Unlock()
+		}()
+	}
+}
+
+// CloseAll closes all idle pooled connections and prevents further prewarming.
+func (p *VisionPool) CloseAll() {
+	p.closed.Store(true)
+	p.mu.Lock()
+	idle := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, e := range idle {
+		_ = e.conn.Close()
+	}
 }

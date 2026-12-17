@@ -435,8 +435,18 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 		qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 		return
 	}
-	// Default: WhyBBRv3 (QUICHE sampler + 16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT + wireless micro-loss immunity).
-	qconn.SetCongestionControl(whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet))
+	// Default: WhyBBRv3.5 (QUICHE sampler + 16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT
+	// + RFC 9406 HyStart++/Policer Guard + Loss Fate 1/(1-p) + RFC 9959 Careful Resume).
+	sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
+	if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
+		if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
+			sender.SetResumeHint(hint)
+		}
+		sender.SetHintCallback(func(h whybbr.ResumeHint) {
+			whybbr.DefaultPathCache.Store(cacheKey, h)
+		})
+	}
+	qconn.SetCongestionControl(sender)
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:
