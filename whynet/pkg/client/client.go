@@ -511,18 +511,13 @@ func (c *Client) dialAndAttachTLS(ctx context.Context) error {
 }
 
 func (c *Client) dialAndAttachUDP(ctx context.Context) error {
-	var basePC net.PacketConn
-	var raddr net.Addr
-	var err error
-	if c.listenUDPFn != nil {
-		basePC, raddr, err = c.listenUDPFn(ctx, c.cfg.EffectiveUDPServer())
-		if err != nil {
-			return err
+	openUDP := func(dctx context.Context) (net.PacketConn, net.Addr, error) {
+		if c.listenUDPFn != nil {
+			return c.listenUDPFn(dctx, c.cfg.EffectiveUDPServer())
 		}
-	} else {
 		udpAddr, rerr := net.ResolveUDPAddr("udp", c.cfg.EffectiveUDPServer())
 		if rerr != nil {
-			return rerr
+			return nil, nil, rerr
 		}
 		network := "udp4"
 		if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
@@ -532,16 +527,23 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		if lerr != nil {
 			rawUDP, lerr = net.ListenUDP("udp", nil)
 			if lerr != nil {
-				return lerr
+				return nil, nil, lerr
 			}
 		}
 		_ = rawUDP.SetReadBuffer(transport.SockBufBytes())
 		_ = rawUDP.SetWriteBuffer(transport.SockBufBytes())
-		basePC = rawUDP
-		raddr = udpAddr
+		return rawUDP, udpAddr, nil
 	}
 
-	stealthPC := proto.NewStealthPacketConn(basePC, c.cfg.Token, false)
+	numPaths := proto.DefaultECMPProbePaths
+	if transport.LowMemory() {
+		numPaths = 2
+	}
+	basePC, stealthPC, raddr, _, err := proto.SelectBestECMPUDP(ctx, numPaths, c.cfg.Token, openUDP)
+	if err != nil {
+		return err
+	}
+
 	quicSNI := c.cfg.SNI
 	if quicSNI == "" {
 		quicSNI = "localhost"
@@ -552,7 +554,6 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 		_ = basePC.Close()
 		return err
 	}
-	transport.ApplyWhyUDPCongestion(qconn, c.cfg.UpMbps)
 
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
@@ -577,7 +578,7 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 	if err := proto.WriteFrame(stream, &proto.Frame{
 		Version: proto.Version2,
 		Type:    proto.TypeHello,
-		Flags:   proto.FlagPadded,
+		Flags:   proto.FlagPadded | proto.FlagDatagramFEC,
 		Payload: proto.WrapPaddedPayload(proto.EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -594,6 +595,11 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
 	lane.SetPacketConn(basePC)
+	lane.SetStealthPacketConn(stealthPC)
+	if ack.Flags&proto.FlagDatagramFEC != 0 {
+		lane.EnableDatagramFEC(true)
+	}
+	transport.ApplyWhyUDPCongestionWithLoss(qconn, c.cfg.UpMbps, lane.SetLossRate)
 	c.session.AttachLane(lane)
 	return nil
 }

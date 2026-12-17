@@ -45,8 +45,11 @@ type Lane struct {
 	Kind     LaneKind
 	rwc      io.ReadWriteCloser
 	bw       *bufio.Writer  // 128 KiB coalescing writer for WhyTLS (eliminates 16KB+21B TLS record tail fragments)
-	quicConn *quic.Conn     // Optional: non-nil for WhyUDP/QUIC lanes (enables native multi-stream & RFC 9221 Datagrams)
-	pktConn  net.PacketConn // Optional: owned client UDP PacketConn closed on lane teardown
+	quicConn  *quic.Conn     // Optional: non-nil for WhyUDP/QUIC lanes (enables native multi-stream & RFC 9221 Datagrams)
+	pktConn   net.PacketConn // Optional: owned client UDP PacketConn closed on lane teardown
+	stealthPC net.PacketConn // Optional: StealthPacketConn receiving live WhyBBRv3.5 loss updates for Tail-Loss Guard
+	fecEnc    *proto.DatagramFECEncoder
+	fecDec    *proto.DatagramFECDecoder
 
 	writeMu sync.Mutex
 
@@ -76,6 +79,10 @@ func NewLane(kind LaneKind, rwc io.ReadWriteCloser, qconn *quic.Conn) *Lane {
 	}
 	if kind == LaneTLS {
 		l.bw = bufio.NewWriterSize(rwc, 128*1024)
+	}
+	if kind == LaneUDP && qconn != nil {
+		l.fecEnc = proto.NewDatagramFECEncoder(l.sendRawDatagram)
+		l.fecDec = proto.NewDatagramFECDecoder()
 	}
 	l.healthy.Store(true)
 	if kind == LaneUDP {
@@ -151,6 +158,34 @@ func (l *Lane) SetPacketConn(pc net.PacketConn) {
 	}
 }
 
+// SetStealthPacketConn attaches the StealthPacketConn for live Tail-Loss Guard loss updates.
+func (l *Lane) SetStealthPacketConn(pc net.PacketConn) {
+	if l != nil {
+		l.stealthPC = pc
+	}
+}
+
+// EnableDatagramFEC toggles Adaptive GF(256) Datagram FEC once both peers negotiate FlagDatagramFEC.
+func (l *Lane) EnableDatagramFEC(on bool) {
+	if l != nil && l.fecEnc != nil {
+		l.fecEnc.SetEnabled(on)
+	}
+}
+
+// SetLossRate feeds live verified random channel loss from WhyBBRv3.5 into both
+// Adaptive Datagram FEC and the StealthPacketConn QUIC Tail-Loss Guard.
+func (l *Lane) SetLossRate(loss float64) {
+	if l == nil {
+		return
+	}
+	if l.fecEnc != nil {
+		l.fecEnc.SetLossRate(loss)
+	}
+	if l.stealthPC != nil {
+		proto.SetStealthLossRate(l.stealthPC, loss)
+	}
+}
+
 func (l *Lane) Close() error {
 	if l == nil {
 		return nil
@@ -159,6 +194,9 @@ func (l *Lane) Close() error {
 		return nil
 	}
 	l.healthy.Store(false)
+	if l.fecEnc != nil {
+		l.fecEnc.Close()
+	}
 	err := l.rwc.Close()
 	if l.quicConn != nil {
 		_ = l.quicConn.CloseWithError(0, "lane closed")
@@ -340,8 +378,7 @@ func (l *Lane) Score() float64 {
 	return rttMs + 0.5*jitMs + inFlightKB*0.08
 }
 
-// SendDatagram sends an unreliable UDP datagram over QUIC (RFC 9221) if supported.
-func (l *Lane) SendDatagram(b []byte) error {
+func (l *Lane) sendRawDatagram(b []byte) error {
 	if !l.IsHealthy() || l.quicConn == nil {
 		return io.ErrClosedPipe
 	}
@@ -351,6 +388,27 @@ func (l *Lane) SendDatagram(b []byte) error {
 		l.framesTx.Add(1)
 	}
 	return err
+}
+
+// SendDatagram sends an unreliable UDP datagram over QUIC (RFC 9221), transparently
+// applying Adaptive GF(256) Datagram FEC when negotiated and channel loss >= 1%.
+func (l *Lane) SendDatagram(b []byte) error {
+	if !l.IsHealthy() || l.quicConn == nil {
+		return io.ErrClosedPipe
+	}
+	if l.fecEnc != nil {
+		return l.fecEnc.Send(b)
+	}
+	return l.sendRawDatagram(b)
+}
+
+// DecodeDatagram decodes a received QUIC datagram (passing plain datagrams straight through
+// or reconstructing lost packets via Adaptive GF(256) FEC).
+func (l *Lane) DecodeDatagram(raw []byte) [][]byte {
+	if l != nil && l.fecDec != nil {
+		return l.fecDec.Decode(raw)
+	}
+	return [][]byte{raw}
 }
 
 // ReceiveDatagram reads an unreliable UDP datagram over QUIC.
@@ -397,6 +455,12 @@ func (l *Lane) Stats() LaneStats {
 //   - WHYNET_CC=bbr3|bbr2|cubic|brutal
 //   - WHYNET_BBR_PROFILE=standard|conservative|aggressive (only for WHYNET_CC=bbr2)
 func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
+	ApplyWhyUDPCongestionWithLoss(qconn, mbps, nil)
+}
+
+// ApplyWhyUDPCongestionWithLoss installs WhyBBRv3.5 (default) and wires optional live
+// random-loss feedback into StealthPacketConn Tail-Loss Guard & Adaptive Datagram FEC.
+func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(float64)) {
 	if qconn == nil {
 		return
 	}
@@ -445,6 +509,9 @@ func ApplyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 		sender.SetHintCallback(func(h whybbr.ResumeHint) {
 			whybbr.DefaultPathCache.Store(cacheKey, h)
 		})
+	}
+	if onLoss != nil {
+		sender.SetLossCallback(onLoss)
 	}
 	qconn.SetCongestionControl(sender)
 }

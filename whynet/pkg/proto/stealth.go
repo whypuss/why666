@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -31,6 +32,18 @@ const (
 	// MaxStealthUDPPacketSize caps outer UDP payload at 1350B (staying strictly <= 1400B
 	// with IPv4/IPv6+UDP headers to prevent fragmentation on 4G/5G/PPPoE links).
 	MaxStealthUDPPacketSize = 1350
+
+	// StealthCtrlPrefix marks authenticated internal StealthPacketConn control datagrams
+	// (0x00 is guaranteed non-QUIC because RFC 9000 Fixed Bit 0x40 is always 1).
+	StealthCtrlPrefix    byte = 0x00
+	StealthCtrlECMPReq   byte = 0x01 // [0x00][0x01][8B clientNonce]
+	StealthCtrlECMPReply byte = 0x02 // [0x00][0x02][8B clientNonce]
+
+	// TailDupMaxPayload caps the Adaptive QUIC Tail-Loss Guard so only small packets
+	// (QUIC Handshake, ACKs, TLS/API/burst tails <= 380B) are duplicated under >=3% loss.
+	TailDupMaxPayload = 380
+	// TailDupLossThreshold is the minimum observed channel random loss (3%) before Tail Dup activates.
+	TailDupLossThreshold = 0.03
 )
 
 // ReplayCache is a bounded, lock-safe TTL replay detector used to reject GFW active
@@ -396,12 +409,52 @@ var gsoBufPool = sync.Pool{
 //     before ever reaching quic-go, defeating active UDP/QUIC probing completely.
 type StealthPacketConn struct {
 	net.PacketConn
-	key        [32]byte
-	isServer   bool
-	replay     *ReplayCache
-	bootPrefix [4]byte
-	bootMask   [8]byte
-	saltSeq    atomic.Uint32
+	key          [32]byte
+	isServer     bool
+	replay       *ReplayCache
+	bootPrefix   [4]byte
+	bootMask     [8]byte
+	saltSeq      atomic.Uint32
+	lossRateBits atomic.Uint64 // lock-free float64 observed channel loss rate (0..1)
+	tailDupSent  atomic.Uint64
+}
+
+// SetLossRate updates the live observed channel random loss rate (0..1) used by
+// the Adaptive QUIC Tail-Loss Guard. Safe for concurrent calls with zero locks.
+func (s *StealthPacketConn) SetLossRate(loss float64) {
+	if s == nil {
+		return
+	}
+	if loss < 0 {
+		loss = 0
+	}
+	if loss > 1 {
+		loss = 1
+	}
+	s.lossRateBits.Store(math.Float64bits(loss))
+}
+
+// LossRate returns the current observed channel random loss rate (0..1).
+func (s *StealthPacketConn) LossRate() float64 {
+	if s == nil {
+		return 0
+	}
+	return math.Float64frombits(s.lossRateBits.Load())
+}
+
+// TailDupCount returns the number of adaptive tail-loss duplicate packets sent.
+func (s *StealthPacketConn) TailDupCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.tailDupSent.Load()
+}
+
+// SetStealthLossRate updates the live loss rate on any StealthPacketConn (including OOB wrappers).
+func SetStealthLossRate(pc net.PacketConn, loss float64) {
+	if setter, ok := pc.(interface{ SetLossRate(float64) }); ok {
+		setter.SetLossRate(loss)
+	}
 }
 
 // NewStealthPacketConn wraps base with WhyNet v3 Turbo authenticated QUIC-masking obfuscation.
@@ -629,6 +682,16 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	totalLen := s.encodePacket(dst, p, true)
 	_, err := s.PacketConn.WriteTo(dst[:totalLen], addr)
+	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix {
+		if math.Float64frombits(s.lossRateBits.Load()) >= TailDupLossThreshold {
+			// Adaptive QUIC Tail-Loss Guard: send a second independently salted copy
+			// of small/tail packets under >=3% random loss. Fresh salt ensures zero
+			// duplicate wire bytes and full compatibility with server replay caches.
+			totalLen2 := s.encodePacket(dst, p, true)
+			_, _ = s.PacketConn.WriteTo(dst[:totalLen2], addr)
+			s.tailDupSent.Add(1)
+		}
+	}
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
 	}
@@ -636,6 +699,23 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// handleControlPacket handles authenticated 0x00-prefixed control datagrams (ECMP probe echo)
+// before they ever reach quic-go. Returns true if consumed.
+func (s *StealthPacketConn) handleControlPacket(payload []byte, addr net.Addr) bool {
+	if len(payload) < 2 || payload[0] != StealthCtrlPrefix {
+		return false
+	}
+	if s.isServer && payload[1] == StealthCtrlECMPReq && len(payload) >= 10 && len(payload) <= 64 {
+		var reply [10]byte
+		reply[0] = StealthCtrlPrefix
+		reply[1] = StealthCtrlECMPReply
+		copy(reply[2:10], payload[2:10])
+		_, _ = s.WriteTo(reply[:], addr)
+		return true
+	}
+	return false
 }
 
 func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -647,6 +727,9 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				return 0, addr, err
 			}
 			if origLen, ok := s.decodePacketInPlace(p[:n]); ok {
+				if s.handleControlPacket(p[:origLen], addr) {
+					continue
+				}
 				return origLen, addr, nil
 			}
 		}
@@ -660,6 +743,9 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, addr, err
 		}
 		if origLen, ok := s.decodePacketInPlace(raw[:n]); ok {
+			if s.handleControlPacket(raw[:origLen], addr) {
+				continue
+			}
 			if origLen > len(p) {
 				origLen = len(p)
 			}

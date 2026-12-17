@@ -53,10 +53,11 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	tcpLn    net.Listener
-	tcpTLS   *tls.Config
-	udpRawPC net.PacketConn
-	quicLn   *quic.Listener
+	tcpLn     net.Listener
+	tcpTLS    *tls.Config
+	udpRawPC  net.PacketConn
+	stealthPC net.PacketConn
+	quicLn    *quic.Listener
 
 	clock     *proto.ClockCalibrator
 	tcpReplay *proto.ReplayCache
@@ -267,6 +268,7 @@ func (s *Server) Start() error {
 				err = qerr
 			} else {
 				s.udpRawPC = rawPC
+				s.stealthPC = stealthPC
 				s.quicLn = qln
 			}
 		}
@@ -709,11 +711,16 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 		return
 	}
 
+	clientFEC := (f.Flags & proto.FlagDatagramFEC) != 0
+	ackFlags := proto.FlagPadded
+	if clientFEC {
+		ackFlags |= proto.FlagDatagramFEC
+	}
 	ackPad := 32 + proto.RandIntn(97)
 	ack := &proto.Frame{
 		Version: proto.Version2,
 		Type:    proto.TypeHelloAck,
-		Flags:   proto.FlagPadded,
+		Flags:   ackFlags,
 		Payload: proto.WrapPaddedPayload([]byte{0}, ackPad),
 	}
 	if err := proto.WriteFrame(stream, ack); err != nil {
@@ -725,10 +732,22 @@ func (s *Server) handleQUICConn(qconn *quic.Conn) {
 	if hello.DownMbps > 0 && (paceMbps == 0 || hello.DownMbps < paceMbps) {
 		paceMbps = hello.DownMbps
 	}
-	transport.ApplyWhyUDPCongestion(qconn, paceMbps)
 
 	ss := s.getOrCreateSession(hello.SessionID, hello.Mode, hello.DownMbps)
 	lane := transport.NewLane(transport.LaneUDP, stream, qconn)
+	if clientFEC {
+		lane.EnableDatagramFEC(true)
+	}
+	transport.ApplyWhyUDPCongestionWithLoss(qconn, paceMbps, func(loss float64) {
+		lane.SetLossRate(loss)
+		// On single-user personal VPS, also feed server->client Tail-Loss Guard cleanly.
+		s.sessMu.Lock()
+		nSess := len(s.sessions)
+		s.sessMu.Unlock()
+		if nSess <= 1 && s.stealthPC != nil {
+			proto.SetStealthLossRate(s.stealthPC, loss)
+		}
+	})
 	ss.sess.AttachLane(lane)
 
 	go s.acceptNativeQUICStreams(qconn, lane)

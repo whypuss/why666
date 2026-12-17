@@ -44,10 +44,11 @@ const (
 
 // Frame flags.
 const (
-	FlagDup      byte = 0x01 // Redundant copy sent simultaneously on another lane
-	FlagHighPrio byte = 0x02 // High-priority latency-sensitive frame
-	FlagEOF      byte = 0x04 // Stream EOF hint
-	FlagPadded   byte = 0x08 // Payload carries [2B padLen][realPayload][padLen random bytes]
+	FlagDup         byte = 0x01 // Redundant copy sent simultaneously on another lane
+	FlagHighPrio    byte = 0x02 // High-priority latency-sensitive frame
+	FlagEOF         byte = 0x04 // Stream EOF hint
+	FlagPadded      byte = 0x08 // Payload carries [2B padLen][realPayload][padLen random bytes]
+	FlagDatagramFEC byte = 0x10 // Negotiated on TypeHello/TypeHelloAck: enables Adaptive GF(256) Datagram FEC
 )
 
 // Address encoding types (SOCKS5 compatible).

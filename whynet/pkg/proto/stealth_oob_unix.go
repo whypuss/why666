@@ -66,6 +66,9 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 				// Unauthenticated / replayed UDP probe -> silent drop!
 				continue
 			}
+			if o.handleControlPacket(buf[:origLen], ms[i].Addr) {
+				continue
+			}
 			ms[i].N = origLen
 			if valid != i {
 				// Copy into ms[valid].Buffers[0] without swapping slice pointers so
@@ -93,6 +96,9 @@ func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UD
 			return 0, 0, 0, addr, err
 		}
 		if origLen, ok := o.decodePacketInPlace(b[:n]); ok {
+			if o.handleControlPacket(b[:origLen], addr) {
+				continue
+			}
 			return origLen, oobn, flags, addr, nil
 		}
 	}

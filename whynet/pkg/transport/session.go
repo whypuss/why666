@@ -946,12 +946,14 @@ func (s *Session) datagramReadLoop(lane *Lane) {
 		if err != nil {
 			return
 		}
-		assocID, addr, payload, err := proto.DecodeUDPPacket(b)
-		if err != nil {
-			continue
-		}
-		if s.onUDPData != nil {
-			s.onUDPData(assocID, addr, payload)
+		for _, decoded := range lane.DecodeDatagram(b) {
+			assocID, addr, payload, err := proto.DecodeUDPPacket(decoded)
+			if err != nil {
+				continue
+			}
+			if s.onUDPData != nil {
+				s.onUDPData(assocID, addr, payload)
+			}
 		}
 	}
 }
