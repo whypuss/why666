@@ -408,13 +408,15 @@ var gsoBufPool = sync.Pool{
 //  4. On the server, ANY unauthenticated or replayed UDP probe is SILENTLY DROPPED
 //     before ever reaching quic-go, defeating active UDP/QUIC probing completely.
 type stealthPeer struct {
-	addr     net.Addr
-	lossBits atomic.Uint64
-	safeWire atomic.Int32
-	fecEn    atomic.Bool
-	mu       sync.Mutex
-	fecEnc   *PacketFECEncoder
-	fecDec   *PacketFECDecoder
+	addr      net.Addr
+	lossBits  atomic.Uint64
+	safeWire  atomic.Int32
+	fecEn     atomic.Bool
+	fecActive atomic.Bool // lock-free mirror of fecEnc.IsActive()
+	workFlag  atomic.Bool // true iff loss >= TailDupLossThreshold or safeWire > 0
+	mu        sync.Mutex
+	fecEnc    *PacketFECEncoder
+	fecDec    *PacketFECDecoder
 }
 
 type recoveredPkt struct {
@@ -445,10 +447,13 @@ type StealthPacketConn struct {
 	pktFECDec     *PacketFECDecoder
 	clientRAddr   atomic.Value // stores net.Addr for async 8ms burst-tail FEC flush & runtime blackhole guard
 
-	// Server-mode per-peer state (guarded by hasPeers atomic.Bool so clean links have 0 locks)
-	hasPeers atomic.Bool
-	peersMu  sync.RWMutex
-	peers    map[string]*stealthPeer
+	// Server-mode per-peer state.
+	// peerActiveCount is non-zero ONLY when at least one peer has loss >= 3% or safeWire > 0,
+	// keeping the clean-link server WriteTo hot path 100% zero-lock and zero-allocation!
+	hasPeers        atomic.Bool
+	peerActiveCount atomic.Int32
+	peersMu         sync.RWMutex
+	peers           map[string]*stealthPeer
 
 	// Sub-MTU fragment reassembly (lazily allocated) & zero-delay FEC recovery queue
 	fragOnce       sync.Once
@@ -497,6 +502,7 @@ func (s *StealthPacketConn) Close() error {
 			delete(s.peers, k)
 		}
 		s.hasPeers.Store(false)
+		s.peerActiveCount.Store(0)
 		s.peersMu.Unlock()
 	}
 	return s.PacketConn.Close()
@@ -685,6 +691,22 @@ func (s *StealthPacketConn) lookupPeer(addr net.Addr) *stealthPeer {
 	return p
 }
 
+func (s *StealthPacketConn) updatePeerWorkFlag(p *stealthPeer) {
+	if p == nil {
+		return
+	}
+	need := math.Float64frombits(p.lossBits.Load()) >= TailDupLossThreshold || p.safeWire.Load() > 0 || p.fecActive.Load()
+	if need {
+		if p.workFlag.CompareAndSwap(false, true) {
+			s.peerActiveCount.Add(1)
+		}
+	} else {
+		if p.workFlag.CompareAndSwap(true, false) {
+			s.peerActiveCount.Add(-1)
+		}
+	}
+}
+
 // SetPeerLossRate updates per-client random loss on a server StealthPacketConn.
 func (s *StealthPacketConn) SetPeerLossRate(addr net.Addr, loss float64) {
 	if s == nil || addr == nil {
@@ -722,9 +744,10 @@ func (s *StealthPacketConn) SetPeerLossRate(addr net.Addr, loss float64) {
 		enc := p.fecEnc
 		p.mu.Unlock()
 		if enc != nil {
-			enc.UpdateLoss(loss)
+			p.fecActive.Store(enc.UpdateLoss(loss))
 		}
 	}
+	s.updatePeerWorkFlag(p)
 }
 
 // SetPeerPacketFEC enables or disables per-client Extreme-Loss Packet FEC on a server.
@@ -739,11 +762,13 @@ func (s *StealthPacketConn) SetPeerPacketFEC(addr net.Addr, enabled bool) {
 	if !enabled {
 		if p := s.lookupPeer(addr); p != nil {
 			p.fecEn.Store(false)
+			p.fecActive.Store(false)
 			p.mu.Lock()
 			if p.fecEnc != nil {
 				p.fecEnc.SetEnabled(false)
 			}
 			p.mu.Unlock()
+			s.updatePeerWorkFlag(p)
 		}
 		return
 	}
@@ -762,6 +787,9 @@ func (s *StealthPacketConn) RemovePeer(addr net.Addr) {
 	key := addr.String()
 	s.peersMu.Lock()
 	if p, ok := s.peers[key]; ok {
+		if p.workFlag.CompareAndSwap(true, false) {
+			s.peerActiveCount.Add(-1)
+		}
 		p.mu.Lock()
 		if p.fecEnc != nil {
 			p.fecEnc.Close()
@@ -882,25 +910,14 @@ func (s *StealthPacketConn) shouldBypassGSO(addr net.Addr) bool {
 		}
 		return false
 	}
-	if !s.hasPeers.Load() || addr == nil {
+	if s.peerActiveCount.Load() == 0 || addr == nil {
 		return false
 	}
 	p := s.lookupPeer(addr)
 	if p == nil {
 		return false
 	}
-	if p.safeWire.Load() > 0 {
-		return true
-	}
-	if p.fecEn.Load() {
-		p.mu.Lock()
-		active := p.fecEnc != nil && p.fecEnc.IsActive()
-		p.mu.Unlock()
-		if active {
-			return true
-		}
-	}
-	return false
+	return p.safeWire.Load() > 0 || p.fecActive.Load()
 }
 
 // NewStealthPacketConn wraps base with WhyNet v3 Turbo authenticated QUIC-masking obfuscation.
@@ -1138,6 +1155,9 @@ func (s *StealthPacketConn) safeWireFor(addr net.Addr) int {
 	if !s.isServer {
 		return int(s.maxSafeWire.Load())
 	}
+	if s.peerActiveCount.Load() == 0 {
+		return 0
+	}
 	if p := s.lookupPeer(addr); p != nil {
 		return int(p.safeWire.Load())
 	}
@@ -1147,7 +1167,7 @@ func (s *StealthPacketConn) safeWireFor(addr net.Addr) int {
 func (s *StealthPacketConn) peerLossAndFEC(addr net.Addr) (float64, *PacketFECEncoder) {
 	if !s.isServer {
 		loss := math.Float64frombits(s.lossRateBits.Load())
-		if !s.pktFECEnabled.Load() {
+		if !s.pktFECEnabled.Load() || loss < PktFECDeactivateLoss {
 			return loss, nil
 		}
 		s.clientFECMu.Lock()
@@ -1158,7 +1178,8 @@ func (s *StealthPacketConn) peerLossAndFEC(addr net.Addr) (float64, *PacketFECEn
 		}
 		return loss, nil
 	}
-	if !s.hasPeers.Load() || addr == nil {
+	// Clean-link zero-lock, zero-allocation fast path:
+	if s.peerActiveCount.Load() == 0 || addr == nil {
 		return math.Float64frombits(s.lossRateBits.Load()), nil
 	}
 	p := s.lookupPeer(addr)
@@ -1166,7 +1187,7 @@ func (s *StealthPacketConn) peerLossAndFEC(addr net.Addr) (float64, *PacketFECEn
 		return math.Float64frombits(s.lossRateBits.Load()), nil
 	}
 	loss := math.Float64frombits(p.lossBits.Load())
-	if !p.fecEn.Load() {
+	if !p.fecActive.Load() {
 		return loss, nil
 	}
 	p.mu.Lock()
@@ -1363,10 +1384,12 @@ func (s *StealthPacketConn) processDecodedPacket(payload []byte, addr net.Addr, 
 			if safeWire == 0 {
 				if p := s.lookupPeer(addr); p != nil {
 					p.safeWire.Store(0)
+					s.updatePeerWorkFlag(p)
 				}
 			} else if safeWire >= MinSafeWireSize && safeWire < MaxStealthUDPPacketSize {
 				p := s.getOrCreatePeer(addr)
 				p.safeWire.Store(int32(safeWire))
+				s.updatePeerWorkFlag(p)
 			}
 		}
 		return nil, false

@@ -78,14 +78,17 @@ func TestWhyBBRv3ProfileWhyNet(t *testing.T) {
 }
 
 type simLinkCfg struct {
-	name       string
-	rateMbps   float64
-	baseRTT    time.Duration
-	queueBytes float64 // if policer==true, treated as token-bucket burst size
-	randomLoss float64
-	policer    bool
-	duration   time.Duration
-	mss        congestion.ByteCount
+	name            string
+	rateMbps        float64
+	midStepAfter    time.Duration // optional: switch link rate to midStepRateMbps after this time
+	midStepRateMbps float64
+	baseRTT         time.Duration
+	jitterDelay     time.Duration // optional: max 5G cellular RTT jitter spike
+	queueBytes      float64       // if policer==true, treated as token-bucket burst size
+	randomLoss      float64
+	policer         bool
+	duration        time.Duration
+	mss             congestion.ByteCount
 }
 
 type simStats struct {
@@ -96,6 +99,7 @@ type simStats struct {
 	qDrops        int
 	totalDrops    int
 	maxRTTMs      float64
+	samples       []float64
 }
 
 type simInflightPkt struct {
@@ -158,16 +162,20 @@ func runDeterministicSim(cc congestion.CongestionControlEx, cfg simLinkCfg, seed
 	const stepDt = 2 * time.Millisecond
 
 	for now.Before(end) {
+		curRateBps := rateBps
+		if cfg.midStepAfter > 0 && cfg.midStepRateMbps > 0 && now.Sub(start) >= cfg.midStepAfter {
+			curRateBps = cfg.midStepRateMbps * 125_000.0
+		}
 		// Advance bottleneck link state.
 		dt := now.Sub(lastLinkUpdate).Seconds()
 		if dt > 0 {
 			if cfg.policer {
-				bucketTokens += dt * rateBps
+				bucketTokens += dt * curRateBps
 				if bucketTokens > cfg.queueBytes {
 					bucketTokens = cfg.queueBytes
 				}
 			} else {
-				queueBytes -= dt * rateBps
+				queueBytes -= dt * curRateBps
 				if queueBytes < 0 {
 					queueBytes = 0
 				}
@@ -259,8 +267,11 @@ func runDeterministicSim(cc congestion.CongestionControlEx, cfg simLinkCfg, seed
 					qDrop = true
 				} else {
 					queueBytes += float64(cfg.mss)
-					extraDelay = time.Duration(queueBytes / rateBps * float64(time.Second))
+					extraDelay = time.Duration(queueBytes / curRateBps * float64(time.Second))
 				}
+			}
+			if cfg.jitterDelay > 0 {
+				extraDelay += time.Duration(rng.Int63n(int64(cfg.jitterDelay)))
 			}
 			if !dropped && cfg.randomLoss > 0 && rng.Float64() < cfg.randomLoss {
 				dropped = true
@@ -328,6 +339,7 @@ func runDeterministicSim(cc congestion.CongestionControlEx, cfg simLinkCfg, seed
 		qDrops:        qDrops,
 		totalDrops:    totalDrops,
 		maxRTTMs:      float64(maxRTT) / float64(time.Millisecond),
+		samples:       steadySamples,
 	}
 }
 
@@ -406,5 +418,71 @@ func TestWhyBBRv35BenchmarkSuite(t *testing.T) {
 	gotHint, found := cache.Lookup(k2)
 	if !found || gotHint.Bandwidth != hint.Bandwidth {
 		t.Fatalf("PathCache lookup across /24 roaming failed")
+	}
+}
+
+func TestWhyBBRv35Real5GJitterAndNoRatchet(t *testing.T) {
+	const mss = congestion.ByteCount(1320)
+
+	// 1. Real 5G cellular jitter (140ms base RTT + up to 55ms jitter bursts, 1.5% loss):
+	// Previously HyStart++ aborted Startup at ~110 Mbps; must now hit >= 285 Mbps!
+	cfg5G := simLinkCfg{
+		name:        "Real5G_Jitter55ms",
+		rateMbps:    320,
+		baseRTT:     140 * time.Millisecond,
+		jitterDelay: 55 * time.Millisecond,
+		queueBytes:  1.5 * 1024 * 1024,
+		randomLoss:  0.015,
+		duration:    6 * time.Second,
+		mss:         mss,
+	}
+	cc5G := whybbr.NewBbrSenderWithProfile(mss, whybbr.ProfileWhyNet)
+	res5G := runDeterministicSim(cc5G, cfg5G, 77)
+	t.Logf("[Real5G_Jitter55ms] avg=%.1f min=%.1f CV=%.1f%% first1.5s=%.2fMB maxRTT=%.0fms",
+		res5G.steadyAvgMbps, res5G.steadyMinMbps, res5G.steadyCVPct, res5G.first15sMB, res5G.maxRTTMs)
+	if res5G.steadyAvgMbps < 285 {
+		t.Fatalf("5G jitter prematurely aborted Startup: avg=%.1f Mbps (want >=285)", res5G.steadyAvgMbps)
+	}
+
+	// 2. Low cached hint (100 Mbps from an earlier slow session) + 5G jitter on a 320 Mbps link:
+	// Previously crCeiling=0.90*hint + crMaxRtt false retreat trapped download at ~150 Mbps!
+	// Must ignore artificial ceiling and climb straight to >= 285 Mbps!
+	lowHint := whybbr.ResumeHint{
+		Bandwidth:  100_000_000 * whybbr.BitsPerSecond,
+		MinRtt:     140 * time.Millisecond,
+		RandomLoss: 0.015,
+		UpdatedAt:  time.Now(),
+	}
+	ccNoRatchet := whybbr.NewBbrSenderWithProfile(mss, whybbr.ProfileWhyNet)
+	ccNoRatchet.SetResumeHint(lowHint)
+	resNoRatchet := runDeterministicSim(ccNoRatchet, cfg5G, 77)
+	t.Logf("[NoRatchet_100MHint_On320M] avg=%.1f min=%.1f CV=%.1f%% first1.5s=%.2fMB",
+		resNoRatchet.steadyAvgMbps, resNoRatchet.steadyMinMbps, resNoRatchet.steadyCVPct, resNoRatchet.first15sMB)
+	if resNoRatchet.steadyAvgMbps < 285 {
+		t.Fatalf("low CarefulResume hint capped/crashed 320M speedtest: avg=%.1f Mbps (want >=285)", resNoRatchet.steadyAvgMbps)
+	}
+
+	// 3. Mid-session capacity expansion (130 Mbps -> 320 Mbps after 2.5s):
+	// BBRv3 Fast-Climb ProbeUP must climb rapidly instead of creeping +15% every 2.24s!
+	cfgExpand := simLinkCfg{
+		name:            "Expand_130M_to_320M",
+		rateMbps:        130,
+		midStepAfter:    2500 * time.Millisecond,
+		midStepRateMbps: 320,
+		baseRTT:         140 * time.Millisecond,
+		jitterDelay:     20 * time.Millisecond,
+		queueBytes:      1.5 * 1024 * 1024,
+		randomLoss:      0.01,
+		duration:        8 * time.Second,
+		mss:             mss,
+	}
+	oldExp := bbr2.NewBbrSenderWithProfile(mss, bbr2.ProfileStandard)
+	oldExpRes := runDeterministicSim(oldExp, cfgExpand, 88)
+	ccExp := whybbr.NewBbrSenderWithProfile(mss, whybbr.ProfileWhyNet)
+	resExp := runDeterministicSim(ccExp, cfgExpand, 88)
+	t.Logf("[Expand_130M_to_320M] OldBBRv1 avg=%.1f samples=%.0f | WhyBBRv3.5 avg=%.1f samples=%.0f",
+		oldExpRes.steadyAvgMbps, oldExpRes.samples, resExp.steadyAvgMbps, resExp.samples)
+	if resExp.steadyAvgMbps < 220 {
+		t.Fatalf("BBRv3 Fast-Climb ProbeUP too slow after capacity jump: avg=%.1f Mbps (want >=220)", resExp.steadyAvgMbps)
 	}
 }
