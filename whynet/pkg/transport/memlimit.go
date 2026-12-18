@@ -69,7 +69,7 @@ func LowMemory() bool {
 			return
 		}
 		total := totalMemoryBytes()
-		lowMemory = total > 0 && total < 640<<20 // <= 512 MiB NAT VPS / OpenWrt (1GB VPS reports ~940MiB)
+		lowMemory = total > 0 && total < 200<<20 // < 200 MiB ultra-low-RAM NAT VPS / OpenWrt
 	})
 	return lowMemory
 }

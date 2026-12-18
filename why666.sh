@@ -1,6 +1,6 @@
 #!/bin/bash
 
 args=("$@")
-is_sh_ver=v3.9.3
+is_sh_ver=v3.9.4
 
 . /etc/why666/sh/src/init.sh
