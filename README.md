@@ -4,7 +4,8 @@
 
 - **GitHub 仓库**：https://github.com/whypuss/why666
 - **在线完整使用说明书与指令生成器**：https://whycat666.pages.dev/
-- **Android 专用客户端 APK (NekoBox WhyNet)**：https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest
+- **Android / 全平台专用客户端 (NekoBox WhyNet)**：https://github.com/whypuss/nekobox-whynet/releases/latest
+- **新一代零冗余协议 YNet2（WhyNet v5.0 Plan B）**：https://github.com/whypuss/ynet2（独立一键部署：`curl -fsSL https://raw.githubusercontent.com/whypuss/ynet2/main/install.sh | sudo bash`）
 
 **核心特性：**
 - **极速多配置并行架构**：基于 `/etc/why666/conf/*.json` 独立多配置管理，秒级增删改查、Caddy 自动 TLS、完整兼容 `systemd` 与 `OpenRC`（Ubuntu / Debian / CentOS / Rocky / SUSE / Alpine，`amd64` / `arm64`），提供主命令 `why666` 与短命令 `yy`。
