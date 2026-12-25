@@ -175,23 +175,10 @@ func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
 	// Strict WhyTLS mode or WhyUDP unavailable:
-	// - Prefer the persistent, reusable multi-lane WhyTLS pool (1..4+ long-lived TLS 1.3
-	//   connections with 1-to-1 stream isolation & WhyTLSPadProfile SplitFirst+ChaffProb)
-	//   whenever tlsSt.Healthy is true. This eliminates per-stream TCP+TLS re-handshakes
-	//   and small-NAT conntrack churn on lossy/high-RTT links!
-	// - On ultra-low-RTT (<65ms) clean links with a warm Vision socket already pooled,
-	//   use 0-RTT Vision direct splice for maximum near-edge throughput.
+	// Use dedicated 1-to-1 0-RTT WhyTLS-Vision (zero TCP-in-TCP HoL blocking, zero
+	// ReorderBuffer overflow, full WhyTLSPadProfile SplitFirst + ChaffProb, full kernel TCP BBR)
+	// with fallback to the persistent WhyTLS mux pool if Vision dial fails.
 	if c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy {
-		tlsRTT := tlsSt.MinRTT
-		if tlsRTT <= 0 {
-			tlsRTT = tlsSt.RTT
-		}
-		if tlsSt.Healthy && !(tlsRTT > 0 && tlsRTT < 65*time.Millisecond && c.vision != nil && c.vision.Len() > 0) {
-			c.MaybeScaleWhyTLSPool()
-			if st, err := c.session.OpenTCPConn(ctx, targetAddr); err == nil {
-				return st, nil
-			}
-		}
 		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
 			return vc, nil
 		}

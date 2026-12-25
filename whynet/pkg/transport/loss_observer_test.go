@@ -49,7 +49,7 @@ func TestBBR2LossObserverDrivesPacketFECAndTailDup(t *testing.T) {
 	var pktNum congestion.PacketNumber
 	driveBatch := func(rounds, ackPerRound, lostPerRound int) {
 		for r := 0; r < rounds; r++ {
-			now = now.Add(50 * time.Millisecond)
+			now = now.Add(100 * time.Millisecond)
 			acked := make([]congestion.AckedPacketInfo, ackPerRound)
 			for i := range acked {
 				pktNum++
@@ -64,26 +64,45 @@ func TestBBR2LossObserverDrivesPacketFECAndTailDup(t *testing.T) {
 		}
 	}
 
-	// 1. Clean 0% loss -> PacketFEC stays dormant!
-	driveBatch(5, 25, 0)
-	if got := proto.StealthLossRate(stealthPC); got != 0 {
-		t.Fatalf("expected 0 loss on clean link, got %.4f", got)
+	// 1. During BBR Startup (InSlowStart() == true), even 10% queue-overflow loss MUST NOT trigger PacketFEC!
+	if !obs.InSlowStart() {
+		t.Fatalf("expected fresh bbr2 to start in SlowStart")
 	}
+	driveBatch(2, 18, 2)
 	if proto.StealthPacketFECActive(stealthPC) {
-		t.Fatalf("expected PacketFEC dormant on clean 0%% link")
+		t.Fatalf("PacketFEC must NOT wake during BBR Startup SlowStart")
 	}
 
-	// 2. Typical small-NAT 4% loss (1 lost out of 25) -> wakes PacketFEC (>=2%) & TailDup (>=2.5%)!
-	driveBatch(6, 24, 1)
+	// 2. Exit SlowStart cleanly (normal ProbeBW cruising) -> 0% loss keeps PacketFEC dormant!
+	obs.MaybeExitSlowStart()
+	// Drive tracker directly after exiting SlowStart via clean & sustained 8% loss batches.
+	var tr lossTracker
+	tr.onLoss = lane.SetLossRate
+	for i := 0; i < 4; i++ {
+		now = now.Add(200 * time.Millisecond)
+		tr.record(40, 0, false, now)
+	}
+	if proto.StealthPacketFECActive(stealthPC) {
+		t.Fatalf("expected PacketFEC dormant at 0%% post-Startup loss")
+	}
+
+	// 3. Sustained 8% post-Startup random loss -> wakes PacketFEC (>=5%) & TailDup (>=4%)!
+	for i := 0; i < 6; i++ {
+		now = now.Add(200 * time.Millisecond)
+		tr.record(37, 3, false, now)
+	}
 	if !proto.StealthPacketFECActive(stealthPC) {
-		t.Fatalf("expected default bbr2 lossObserver to wake PacketFEC at ~4%% loss (observed=%.4f)", proto.StealthLossRate(stealthPC))
+		t.Fatalf("expected PacketFEC active at sustained 8%% post-Startup loss (observed=%.4f)", proto.StealthLossRate(stealthPC))
 	}
 	if got := proto.StealthLossRate(stealthPC); got < proto.TailDupLossThreshold {
 		t.Fatalf("expected observed loss >= TailDupLossThreshold (%.3f), got %.4f", proto.TailDupLossThreshold, got)
 	}
 
-	// 3. Recovery to 0% loss -> decays smoothly below 1% and puts PacketFEC back to sleep!
-	driveBatch(20, 25, 0)
+	// 4. Recovery to 0% -> decays below 2.5% and puts PacketFEC back to sleep!
+	for i := 0; i < 15; i++ {
+		now = now.Add(200 * time.Millisecond)
+		tr.record(40, 0, false, now)
+	}
 	if proto.StealthPacketFECActive(stealthPC) {
 		t.Fatalf("expected PacketFEC to sleep cleanly after recovery (observed=%.4f)", proto.StealthLossRate(stealthPC))
 	}

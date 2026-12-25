@@ -560,9 +560,10 @@ func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(fl
 	qconn.SetCongestionControl(sender)
 }
 
-// lossTracker computes a fast, allocation-free EWMA packet loss rate from QUIC ACK/loss
-// callbacks so default bbr2 drives TailDup (>=2.5%), PacketFEC (>=2%), DatagramFEC (>=1%),
-// and RuntimeBlackholeProbe (>=35%) on poor-route small NAT links.
+// lossTracker computes a conservative, allocation-free EWMA post-Startup packet loss rate
+// from QUIC ACK/loss callbacks so default bbr2 drives TailDup (>=4%), PacketFEC (>=5%),
+// DatagramFEC (>=1%), and RuntimeBlackholeProbe (>=50%) without false-triggering during
+// BBR Startup queue-overflow probing (which caused congestion collapse on normal webpages!).
 type lossTracker struct {
 	acked      uint64
 	lost       uint64
@@ -572,27 +573,31 @@ type lossTracker struct {
 	onLoss     func(float64)
 }
 
-func (t *lossTracker) record(acked, lost int, now monotime.Time) {
+func (t *lossTracker) record(acked, lost int, inSlowStart bool, now monotime.Time) {
 	if acked <= 0 && lost <= 0 {
+		return
+	}
+	// Never count BBR Startup (2.89x ramp) queue-overflow probes as random channel loss!
+	if inSlowStart {
 		return
 	}
 	t.acked += uint64(acked)
 	t.lost += uint64(lost)
 	total := t.acked + t.lost
-	if total < 20 && (t.lastEmit == 0 || now.Sub(t.lastEmit) < 400*time.Millisecond) {
+	if total < 40 && (t.lastEmit == 0 || now.Sub(t.lastEmit) < 800*time.Millisecond) {
 		return
 	}
-	if total == 0 {
+	if total < 10 {
 		return
 	}
 	sample := float64(t.lost) / float64(total)
 	if t.lastEmit == 0 {
-		t.ewma = sample
+		// Start conservatively (require sustained loss across >=2 windows to cross 5% FEC).
+		t.ewma = sample * 0.5
 	} else {
-		// Faster rise on sudden loss spikes (0.45), smooth decay on recovery (0.25).
 		alpha := 0.25
 		if sample > t.ewma {
-			alpha = 0.45
+			alpha = 0.35
 		}
 		t.ewma = alpha*sample + (1-alpha)*t.ewma
 	}
@@ -626,12 +631,12 @@ func newLossObservingCC(base congestion.CongestionControl, onLoss func(float64))
 
 func (c *lossObservingCC) OnPacketAcked(number congestion.PacketNumber, ackedBytes, priorInFlight congestion.ByteCount, eventTime monotime.Time) {
 	c.CongestionControl.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
-	c.tracker.record(1, 0, eventTime)
+	c.tracker.record(1, 0, c.CongestionControl.InSlowStart(), eventTime)
 }
 
 func (c *lossObservingCC) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
 	c.CongestionControl.OnCongestionEvent(number, lostBytes, priorInFlight)
-	c.tracker.record(0, 1, monotime.Now())
+	c.tracker.record(0, 1, c.CongestionControl.InSlowStart(), monotime.Now())
 }
 
 type lossObservingCCEx struct {
@@ -648,17 +653,17 @@ func newLossObservingCCEx(base congestion.CongestionControlEx, onLoss func(float
 
 func (c *lossObservingCCEx) OnPacketAcked(number congestion.PacketNumber, ackedBytes, priorInFlight congestion.ByteCount, eventTime monotime.Time) {
 	c.CongestionControlEx.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
-	c.tracker.record(1, 0, eventTime)
+	c.tracker.record(1, 0, c.CongestionControlEx.InSlowStart(), eventTime)
 }
 
 func (c *lossObservingCCEx) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
 	c.CongestionControlEx.OnCongestionEvent(number, lostBytes, priorInFlight)
-	c.tracker.record(0, 1, monotime.Now())
+	c.tracker.record(0, 1, c.CongestionControlEx.InSlowStart(), monotime.Now())
 }
 
 func (c *lossObservingCCEx) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
 	c.CongestionControlEx.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
-	c.tracker.record(len(ackedPackets), len(lostPackets), eventTime)
+	c.tracker.record(len(ackedPackets), len(lostPackets), c.CongestionControlEx.InSlowStart(), eventTime)
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:

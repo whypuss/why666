@@ -696,12 +696,12 @@ func TestSeparateTCPAndUDPPorts(t *testing.T) {
 	}
 }
 
-func TestPersistentWhyTLSPoolReuseNoRehandshake(t *testing.T) {
+func TestModeTLSVisionConcurrentStreamsNoStall(t *testing.T) {
 	echoAddr, stopEcho := startEchoTCP(t)
 	defer stopEcho()
 
 	logger := log.New(io.Discard, "", 0)
-	token := "nat-persistent-tcp-reuse-secret"
+	token := "vision-concurrent-web-secret"
 	srv, err := server.New(&proto.ServerConfig{
 		Listen: "127.0.0.1:0",
 		Token:  token,
@@ -727,41 +727,43 @@ func TestPersistentWhyTLSPoolReuseNoRehandshake(t *testing.T) {
 	}
 	defer cli.Close()
 
-	var outerTCPDials atomic.Int32
-	cli.SetDialTCP(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		outerTCPDials.Add(1)
-		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
-	})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := cli.Connect(ctx); err != nil {
 		t.Fatalf("ModeTLS connect failed: %v", err)
 	}
 
-	// Open 10 sequential proxied TCP streams via DialTCP:
-	// All 10 MUST reuse the persistent WhyTLS connection pool (<= 2 outer TCP dials, NOT 10!).
+	// Open 10 concurrent ModeTLS Vision streams (simulating browser webpage load).
+	var errCount atomic.Int32
+	doneCh := make(chan struct{}, 10)
 	for i := 0; i < 10; i++ {
-		conn, err := cli.DialTCP(ctx, echoAddr)
-		if err != nil {
-			t.Fatalf("DialTCP #%d failed: %v", i, err)
-		}
-		want := []byte(fmt.Sprintf("REUSED_TLS_STREAM_%02d", i))
-		if _, err := conn.Write(want); err != nil {
+		go func(idx int) {
+			defer func() { doneCh <- struct{}{} }()
+			conn, err := cli.DialTCP(ctx, echoAddr)
+			if err != nil {
+				errCount.Add(1)
+				return
+			}
+			want := bytes.Repeat([]byte(fmt.Sprintf("WEB_STREAM_%02d_", idx)), 512)
+			if _, err := conn.Write(want); err != nil {
+				_ = conn.Close()
+				errCount.Add(1)
+				return
+			}
+			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			got, err := io.ReadAll(conn)
 			_ = conn.Close()
-			t.Fatalf("write #%d failed: %v", i, err)
-		}
-		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		got, err := io.ReadAll(conn)
-		_ = conn.Close()
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("stream #%d mismatch: got=%q err=%v", i, string(got), err)
-		}
+			if err != nil || !bytes.Equal(got, want) {
+				errCount.Add(1)
+			}
+		}(i)
 	}
-
-	if dials := outerTCPDials.Load(); dials > 2 {
-		t.Fatalf("expected persistent WhyTLS pool reuse (<=2 outer TCP dials across 10 sequential streams), got %d dials", dials)
+	for i := 0; i < 10; i++ {
+		<-doneCh
+	}
+	if errCount.Load() != 0 {
+		t.Fatalf("expected 0 errors across 10 concurrent ModeTLS Vision streams, got %d", errCount.Load())
 	}
 }

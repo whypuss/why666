@@ -47,10 +47,10 @@ const (
 	maxStealthPeers           = 4096
 
 	// TailDupMaxPayload caps the Adaptive QUIC Tail-Loss Guard so only small packets
-	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=2.5% loss.
+	// (QUIC Handshake, DNS, API/burst tails <= 380B) are duplicated under >=4% sustained loss.
 	TailDupMaxPayload = 380
-	// TailDupLossThreshold is the minimum observed channel random loss (2.5%) before Tail Dup activates.
-	TailDupLossThreshold = 0.025
+	// TailDupLossThreshold is the minimum observed channel random loss (4%) before Tail Dup activates.
+	TailDupLossThreshold = 0.04
 	// tailDupMinIntervalNs throttles TailDup to at most 1 duplicate per 3ms (~333 pkt/s)
 	// so continuous high-rate QUIC ACK streams during 300+ Mbps downloads are never doubled.
 	tailDupMinIntervalNs = int64(3 * time.Millisecond)
@@ -576,9 +576,9 @@ func (s *StealthPacketConn) SetLossRate(loss float64) {
 		}
 	}
 
-	// Runtime passive size-blackhole guard: if sustained severe loss (>=35%) occurs while
+	// Runtime passive size-blackhole guard: if sustained severe loss (>=50%) occurs while
 	// small packets are still flowing cleanly, quietly probe stepped sizes without dropping QUIC.
-	if !s.isServer && loss >= 0.35 && s.maxSafeWire.Load() == 0 && s.smallRxCount.Load() >= 2 {
+	if !s.isServer && loss >= 0.50 && s.maxSafeWire.Load() == 0 && s.smallRxCount.Load() >= 2 {
 		s.maybeTriggerRuntimeBlackholeProbe()
 	}
 }

@@ -36,25 +36,23 @@ const (
 	StealthCtrlFECParity byte = 0x04
 
 	pktFECHeaderSize   = 6
-	pktFECMaxDataSize  = 1420
-	pktFECMaxK         = 10
+	pktFECMaxDataSize  = 1320
+	pktFECMaxK         = 5
 	pktFECRingSlots    = 32
 	pktFECFlushTimeout = 8 * time.Millisecond
 
-	// Multi-tier NAT/Weak-Link Packet FEC hysteresis:
-	//   - Clean links (<2%): 0% overhead, completely dormant.
-	//   - 2%..5% (or active 1%..5%): K=10, R=1 (10% overhead -> drops 3% loss to <0.04%!)
-	//   - 5%..10%:                   K=6,  R=1 (16.7% overhead -> drops 6% loss to <0.35%!)
-	//   - >=10% (PktFECHighLoss):    K=4,  R=2 (GF(256) 2-parity, recovers ANY 2 drops in 4!)
-	PktFECActivateLoss   = 0.02
-	PktFECDeactivateLoss = 0.01
-	PktFECMidLoss        = 0.05
-	PktFECHighLoss       = 0.10
+	// Wire-compatible & PPPoE/5G-MTU-safe Packet FEC hysteresis (K<=5, outer <=1347B):
+	//   - Clean & normal WAN links (<5% sustained post-Startup loss): 0% overhead, dormant.
+	//   - 5%..12% (or active 2.5%..12%): K=5, R=1 (pure XOR, 20% overhead, 100% compatible with all v3.7+ servers)
+	//   - >=12% (PktFECHighLoss):        K=4, R=2 (GF(256) 2-parity, recovers ANY 2 drops in 4!)
+	PktFECActivateLoss   = 0.05
+	PktFECDeactivateLoss = 0.025
+	PktFECHighLoss       = 0.12
 )
 
-// Distinct non-zero GF(256) weights for Parity 1 across up to K=10 source packets.
+// Distinct non-zero GF(256) weights for Parity 1 across up to K=5 source packets.
 // Since all weights are distinct, det([[1,1],[c1[a],c1[b]]]) = c1[a]^c1[b] != 0 for all a != b.
-var pktFECC1 = [pktFECMaxK]byte{1, 2, 4, 8, 16, 32, 64, 128, 29, 58}
+var pktFECC1 = [pktFECMaxK]byte{1, 2, 4, 8, 16}
 
 // PacketFECEncoder encodes outgoing 1-RTT QUIC packets with adaptive GF(256) parity
 // ONLY when random channel loss crosses PktFECActivateLoss (10%).
@@ -143,14 +141,10 @@ func (e *PacketFECEncoder) params() (kTarget, r int) {
 		return 0, 0
 	}
 	loss := math.Float64frombits(e.lossRateBits.Load())
-	switch {
-	case loss >= PktFECHighLoss:
+	if loss >= PktFECHighLoss {
 		return 4, 2
-	case loss >= PktFECMidLoss:
-		return 6, 1
-	default:
-		return 10, 1
 	}
+	return 5, 1
 }
 
 // Encode wraps a 1-RTT QUIC packet when extreme-loss FEC is active.

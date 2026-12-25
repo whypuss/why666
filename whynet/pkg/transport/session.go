@@ -917,15 +917,16 @@ func (s *Session) readLoop(lane *Lane) {
 		anyLeft := s.udpLane.IsHealthy() || len(s.tlsLanes) > 0
 		s.laneMu.Unlock()
 
-		if !anyLeft {
-			// Every lane died: abort stuck streams immediately so caller can recover cleanly.
-			s.streamMu.Lock()
-			for id, st := range s.streams {
+		// Abort streams bound to the dead lane (or all streams if no lane remains)
+		// so callers never hang forever on a dropped pooled TLS lane.
+		s.streamMu.Lock()
+		for id, st := range s.streams {
+			if !anyLeft || st.lanePtr.Load() == lane {
 				st.closeLocal(ErrNoHealthyLane)
 				delete(s.streams, id)
 			}
-			s.streamMu.Unlock()
 		}
+		s.streamMu.Unlock()
 		if s.onLaneEnd != nil && !s.closed.Load() {
 			s.onLaneEnd(lane.Kind)
 		}

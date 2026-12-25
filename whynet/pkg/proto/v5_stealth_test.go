@@ -50,15 +50,15 @@ func TestShouldBypassGSOOnTailDup(t *testing.T) {
 	}
 	defer raw.Close()
 	s := newStealthPacketConnCore(raw, "taildup-gso-test", false)
-	// Even with PacketFEC disabled, loss >= TailDupLossThreshold (2.5%) must bypass GSO
+	// Even with PacketFEC disabled, loss >= TailDupLossThreshold (4%) must bypass GSO
 	// so Android/Linux WriteMsgUDP falls through to WriteTo and emits TailDup copies.
-	s.SetLossRate(0.01)
+	s.SetLossRate(0.02)
 	if s.shouldBypassGSO(nil) {
-		t.Fatalf("expected GSO enabled on clean 1%% link")
+		t.Fatalf("expected GSO enabled on clean 2%% link")
 	}
-	s.SetLossRate(0.03)
+	s.SetLossRate(0.05)
 	if !s.shouldBypassGSO(nil) {
-		t.Fatalf("expected GSO bypassed at 3%% loss (>= TailDupLossThreshold 2.5%%)")
+		t.Fatalf("expected GSO bypassed at 5%% loss (>= TailDupLossThreshold 4%%)")
 	}
 }
 
