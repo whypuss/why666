@@ -52,9 +52,10 @@ type Client struct {
 	session *transport.Session
 	vision  *proto.VisionPool
 
-	activeVision atomic.Int32
-	visionBytes  atomic.Uint64
-	bondStripe   atomic.Uint64
+	activeVision    atomic.Int32
+	visionBytes     atomic.Uint64
+	visionCoolUntil atomic.Int64
+	bondStripe      atomic.Uint64
 
 	socksLn net.Listener
 	httpLn  net.Listener
@@ -151,13 +152,16 @@ func (c *Client) openVisionTCP(ctx context.Context, targetAddr string, allowCold
 			return nil, err
 		}
 	}
-	if c.vision != nil && !transport.LowMemory() && c.activeVision.Load() < 6 {
-		c.vision.Prewarm(c.ctx, 2)
+	if c.vision != nil && !transport.LowMemory() && c.activeVision.Load() < 4 {
+		c.vision.Prewarm(c.ctx, 1)
 	}
 	c.activeVision.Add(1)
 	vc := proto.NewClientVisionConn(conn, nil, targetAddr, func(tx, rx uint64) {
 		c.visionBytes.Add(tx + rx)
 	})
+	if sid, sidErr := proto.NewSessionID(); sidErr == nil {
+		vc.SetPadProfile(proto.NewWhyTLSPadProfile(c.cfg.Token, sid))
+	}
 	vc.SetOnClose(func() {
 		c.activeVision.Add(-1)
 	})
@@ -170,8 +174,24 @@ func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.
 	}
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
-	// Strict WhyTLS mode or WhyUDP unavailable -> 0-RTT WhyTLS-Vision direct zero-framing splice!
+	// Strict WhyTLS mode or WhyUDP unavailable:
+	// - Prefer the persistent, reusable multi-lane WhyTLS pool (1..4+ long-lived TLS 1.3
+	//   connections with 1-to-1 stream isolation & WhyTLSPadProfile SplitFirst+ChaffProb)
+	//   whenever tlsSt.Healthy is true. This eliminates per-stream TCP+TLS re-handshakes
+	//   and small-NAT conntrack churn on lossy/high-RTT links!
+	// - On ultra-low-RTT (<65ms) clean links with a warm Vision socket already pooled,
+	//   use 0-RTT Vision direct splice for maximum near-edge throughput.
 	if c.cfg.Mode == proto.ModeTLS || !udpSt.Healthy {
+		tlsRTT := tlsSt.MinRTT
+		if tlsRTT <= 0 {
+			tlsRTT = tlsSt.RTT
+		}
+		if tlsSt.Healthy && !(tlsRTT > 0 && tlsRTT < 65*time.Millisecond && c.vision != nil && c.vision.Len() > 0) {
+			c.MaybeScaleWhyTLSPool()
+			if st, err := c.session.OpenTCPConn(ctx, targetAddr); err == nil {
+				return st, nil
+			}
+		}
 		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
 			return vc, nil
 		}
@@ -186,9 +206,28 @@ func (c *Client) openTCPConn(ctx context.Context, targetAddr string) (transport.
 	//     (WhyUDP remains active for UDP datagrams & instant TCP-block failover.)
 	//   - High-RTT cross-border links (minRTT >= 65ms, e.g. 140ms AWS Sydney): WhyUDP is
 	//     Primary for 1-2 streams, bursting extra concurrent flows onto <=4 Vision TCP lanes.
-	if c.cfg.Mode == proto.ModeHybrid && tlsSt.Healthy && udpSt.RTT > 0 && udpSt.RTT < 65*time.Millisecond {
-		if vc, err := c.openVisionTCP(ctx, targetAddr, true); err == nil {
-			return vc, nil
+	udpRTT := udpSt.MinRTT
+	if udpRTT <= 0 {
+		udpRTT = udpSt.RTT
+	}
+	if c.cfg.Mode == proto.ModeHybrid && udpSt.Healthy && udpRTT > 0 && udpRTT < 65*time.Millisecond {
+		visionReady := c.vision != nil && c.vision.Len() > 0
+		if visionReady {
+			if vc, err := c.openVisionTCP(ctx, targetAddr, false); err == nil {
+				return vc, nil
+			}
+		} else if c.activeVision.Load() > 0 && time.Now().UnixNano() >= c.visionCoolUntil.Load() {
+			vctx, vcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+			vc, err := c.openVisionTCP(vctx, targetAddr, true)
+			vcancel()
+			if err == nil {
+				return vc, nil
+			}
+			if ctx.Err() == nil {
+				c.visionCoolUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
+			}
+		} else if c.vision != nil && time.Now().UnixNano() >= c.visionCoolUntil.Load() {
+			c.vision.Prewarm(c.ctx, 2)
 		}
 	}
 
@@ -393,13 +432,9 @@ connected:
 			c.onLaneEnded(transport.LaneUDP)
 		}
 	}
-	if c.vision != nil && (c.cfg.Mode == proto.ModeTLS || c.cfg.Mode == proto.ModeHybrid || c.cfg.Mode == proto.ModeBond) {
-		prewarmN := 4
-		if transport.LowMemory() {
-			prewarmN = 1
-		}
-		c.vision.Prewarm(c.ctx, prewarmN)
-	}
+	// Avoid burst-prewarming multiple silent TLS connections at Connect() (which creates
+	// a sharp flow-burst fingerprint on ISP DPI and wastes small-NAT conntrack entries).
+	// VisionPool warms lazily on first active TCP flow.
 
 	tlsSt, udpSt := c.session.LaneSnapshot()
 	c.logger.Printf("[whynet-client] connected to tcp=%s udp=%s (mode=%s, session=%s, TLS=%v, UDP/QUIC=%v)",
@@ -439,8 +474,14 @@ func (c *Client) redialLoop(kind transport.LaneKind, ch <-chan struct{}) {
 			case <-timer.C:
 			}
 			backoff *= 2
-			if backoff > 10*time.Second {
-				backoff = 10 * time.Second
+			maxBackoff := 10 * time.Second
+			if kind == transport.LaneUDP {
+				// Back off up to 60s when UDP is blocked/throttled by ISP so we don't
+				// continuously spam failed UDP probes on carrier-filtered ports.
+				maxBackoff = 60 * time.Second
+			}
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
 	}
@@ -631,7 +672,9 @@ func (c *Client) dialAndAttachUDP(ctx context.Context) error {
 	}
 
 	helloFlags := uint8(proto.FlagPadded)
-	if os.Getenv("WHYNET_FEC") == "1" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "bbr3") {
+	// Auto-enable adaptive Datagram + Packet FEC by default (0% overhead on clean <2% links;
+	// automatically protects 2%+ lossy small-NAT routes). Set WHYNET_FEC=0 to disable.
+	if os.Getenv("WHYNET_FEC") != "0" {
 		helloFlags |= proto.FlagDatagramFEC | proto.FlagPacketFEC
 	}
 	helloPad := 32 + proto.RandIntn(97)

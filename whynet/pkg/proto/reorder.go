@@ -27,15 +27,19 @@ var (
 	MaxReorderChunks = MaxReorderWindow
 )
 
-// SetReorderBudget tunes the out-of-order reassembly limits. Call once at
-// startup with values derived from the host's available memory.
+var reorderBudgetOnce sync.Once
+
+// SetReorderBudget tunes the out-of-order reassembly limits once at startup
+// with values derived from the host's available memory (race-free under concurrent sessions).
 func SetReorderBudget(maxBytes, maxChunks int) {
-	if maxBytes > 0 {
-		MaxReorderBytes = maxBytes
-	}
-	if maxChunks > 0 {
-		MaxReorderChunks = maxChunks
-	}
+	reorderBudgetOnce.Do(func() {
+		if maxBytes > 0 {
+			MaxReorderBytes = maxBytes
+		}
+		if maxChunks > 0 {
+			MaxReorderChunks = maxChunks
+		}
+	})
 }
 
 // ReorderBuffer reassembles ordered stream chunks arriving out-of-order across

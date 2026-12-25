@@ -269,9 +269,11 @@ func (s *Session) StartProbing(interval time.Duration) {
 				minIdle = 4 * time.Second
 				silentTimeout = 12 * time.Second
 			} else {
-				nextWait = time.Duration(8000+proto.RandIntn(8000)) * time.Millisecond
-				minIdle = 7 * time.Second
-				silentTimeout = 28 * time.Second
+				// Wide randomized idle interval (30..60s) eliminates fixed-period
+				// heartbeat fingerprints on idle TCP/UDP connections.
+				nextWait = time.Duration(30000+proto.RandIntn(30000)) * time.Millisecond
+				minIdle = 25 * time.Second
+				silentTimeout = 90 * time.Second
 			}
 
 			timer := time.NewTimer(nextWait)
@@ -309,13 +311,11 @@ func (s *Session) probeAllLanes(silentTimeout, minIdle time.Duration) {
 			continue
 		}
 		// WhyUDP native QUIC lanes rely on quic-go's transport-level KeepAlivePeriod (15s)
-		// & MaxIdleTimeout (45s), which track BOTH upload and download ACKs at zero overhead
-		// and NEVER falsely kill an active 10s upload stream!
-		if l.Kind == LaneUDP && l.QUICConn() != nil {
-			continue
-		}
+		// & MaxIdleTimeout (45s) for liveness so active uploads are NEVER falsely killed.
+		// We still emit periodic TypePing probes so minRTT/RTT/melt-breaker state stay fresh!
+		isNativeQUIC := l.Kind == LaneUDP && l.QUICConn() != nil
 		idle := l.IdleDuration()
-		if idle > silentTimeout {
+		if !isNativeQUIC && idle > silentTimeout {
 			_ = l.Close()
 			continue
 		}
@@ -1236,8 +1236,11 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 // CloseWrite sends a FIN frame carrying the exact final sequence number.
 func (st *Stream) CloseWrite() error {
+	if st.closed.Load() {
+		return nil
+	}
 	st.writeMu.Lock()
-	if st.writeDone {
+	if st.writeDone || st.closed.Load() {
 		st.writeMu.Unlock()
 		return nil
 	}
@@ -1280,5 +1283,5 @@ func (st *Stream) ReorderStats() (duplicates, outOfOrder uint64) {
 func (st *Stream) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
 func (st *Stream) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} }
 func (st *Stream) SetDeadline(t time.Time) error      { _ = st.SetReadDeadline(t); return st.SetWriteDeadline(t) }
-func (st *Stream) SetReadDeadline(t time.Time) error  { return nil }
+func (st *Stream) SetReadDeadline(t time.Time) error  { st.rb.SetReadDeadline(t); return nil }
 func (st *Stream) SetWriteDeadline(t time.Time) error { return nil }

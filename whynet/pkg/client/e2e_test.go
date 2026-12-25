@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,11 +274,12 @@ func TestWhyTLSGhostGateZeroCertLeakAndParallelPool(t *testing.T) {
 
 	logger := log.New(io.Discard, "", 0)
 	token := "whytls-ghost-pool-secret"
-	// Default Zero-SNI server (no SNI, no Masquerade -> Ghost Blackhole active!)
+	// Opt-in Ghost Blackhole mode (zero cert leak on unauthenticated probes).
 	srv, err := server.New(&proto.ServerConfig{
-		Listen: "127.0.0.1:0",
-		Token:  token,
-		Mode:   proto.ModeHybrid,
+		Listen:     "127.0.0.1:0",
+		Token:      token,
+		Mode:       proto.ModeHybrid,
+		Masquerade: "blackhole",
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -690,5 +693,75 @@ func TestSeparateTCPAndUDPPorts(t *testing.T) {
 	_ = st.Close()
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("dual-port echo mismatch: got=%q err=%v", string(got), err)
+	}
+}
+
+func TestPersistentWhyTLSPoolReuseNoRehandshake(t *testing.T) {
+	echoAddr, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	logger := log.New(io.Discard, "", 0)
+	token := "nat-persistent-tcp-reuse-secret"
+	srv, err := server.New(&proto.ServerConfig{
+		Listen: "127.0.0.1:0",
+		Token:  token,
+		Mode:   proto.ModeTLS,
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli, err := client.New(&proto.ClientConfig{
+		Server:    srv.TCPAddr(),
+		Token:     token,
+		Mode:      proto.ModeTLS,
+		Insecure:  true,
+		PinSHA256: srv.PinSHA256(),
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	var outerTCPDials atomic.Int32
+	cli.SetDialTCP(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		outerTCPDials.Add(1)
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("ModeTLS connect failed: %v", err)
+	}
+
+	// Open 10 sequential proxied TCP streams via DialTCP:
+	// All 10 MUST reuse the persistent WhyTLS connection pool (<= 2 outer TCP dials, NOT 10!).
+	for i := 0; i < 10; i++ {
+		conn, err := cli.DialTCP(ctx, echoAddr)
+		if err != nil {
+			t.Fatalf("DialTCP #%d failed: %v", i, err)
+		}
+		want := []byte(fmt.Sprintf("REUSED_TLS_STREAM_%02d", i))
+		if _, err := conn.Write(want); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write #%d failed: %v", i, err)
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		got, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("stream #%d mismatch: got=%q err=%v", i, string(got), err)
+		}
+	}
+
+	if dials := outerTCPDials.Load(); dials > 2 {
+		t.Fatalf("expected persistent WhyTLS pool reuse (<=2 outer TCP dials across 10 sequential streams), got %d dials", dials)
 	}
 }

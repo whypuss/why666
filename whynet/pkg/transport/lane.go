@@ -13,6 +13,7 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
 	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
 	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/whypuss/why666/whynet/pkg/proto"
@@ -32,6 +33,7 @@ type LaneStats struct {
 	Kind      LaneKind      `json:"kind"`
 	Healthy   bool          `json:"healthy"`
 	RTT       time.Duration `json:"rtt_ns"`
+	MinRTT    time.Duration `json:"min_rtt_ns"`
 	Jitter    time.Duration `json:"jitter_ns"`
 	InFlight  int64         `json:"in_flight_bytes"`
 	BytesTx   uint64        `json:"bytes_tx"`
@@ -470,6 +472,7 @@ func (l *Lane) Stats() LaneStats {
 		Kind:     l.Kind,
 		Healthy:  l.IsHealthy(),
 		RTT:      time.Duration(l.rttNs.Load()),
+		MinRTT:   time.Duration(l.minRttNs.Load()),
 		Jitter:   time.Duration(l.jitterNs.Load()),
 		InFlight: l.inFlight.Load(),
 		BytesTx:  l.bytesTx.Load(),
@@ -545,7 +548,117 @@ func ApplyWhyUDPCongestionWithLoss(qconn *quic.Conn, mbps uint32, onLoss func(fl
 	case "aggressive":
 		profile = bbr2.ProfileAggressive
 	}
-	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
+	sender := bbr2.NewBbrSenderWithProfile(initMSS, profile)
+	if onLoss != nil {
+		if ex, ok := any(sender).(congestion.CongestionControlEx); ok {
+			qconn.SetCongestionControl(newLossObservingCCEx(ex, onLoss))
+			return
+		}
+		qconn.SetCongestionControl(newLossObservingCC(sender, onLoss))
+		return
+	}
+	qconn.SetCongestionControl(sender)
+}
+
+// lossTracker computes a fast, allocation-free EWMA packet loss rate from QUIC ACK/loss
+// callbacks so default bbr2 drives TailDup (>=2.5%), PacketFEC (>=2%), DatagramFEC (>=1%),
+// and RuntimeBlackholeProbe (>=35%) on poor-route small NAT links.
+type lossTracker struct {
+	acked      uint64
+	lost       uint64
+	ewma       float64
+	lastReport float64
+	lastEmit   monotime.Time
+	onLoss     func(float64)
+}
+
+func (t *lossTracker) record(acked, lost int, now monotime.Time) {
+	if acked <= 0 && lost <= 0 {
+		return
+	}
+	t.acked += uint64(acked)
+	t.lost += uint64(lost)
+	total := t.acked + t.lost
+	if total < 20 && (t.lastEmit == 0 || now.Sub(t.lastEmit) < 400*time.Millisecond) {
+		return
+	}
+	if total == 0 {
+		return
+	}
+	sample := float64(t.lost) / float64(total)
+	if t.lastEmit == 0 {
+		t.ewma = sample
+	} else {
+		// Faster rise on sudden loss spikes (0.45), smooth decay on recovery (0.25).
+		alpha := 0.25
+		if sample > t.ewma {
+			alpha = 0.45
+		}
+		t.ewma = alpha*sample + (1-alpha)*t.ewma
+	}
+	if t.ewma < 0.002 {
+		t.ewma = 0
+	}
+	t.acked = 0
+	t.lost = 0
+	t.lastEmit = now
+	diff := t.ewma - t.lastReport
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff >= 0.005 || (t.ewma == 0 && t.lastReport > 0) || (t.ewma >= proto.PktFECActivateLoss && t.lastReport < proto.PktFECActivateLoss) {
+		t.lastReport = t.ewma
+		t.onLoss(t.ewma)
+	}
+}
+
+type lossObservingCC struct {
+	congestion.CongestionControl
+	tracker lossTracker
+}
+
+func newLossObservingCC(base congestion.CongestionControl, onLoss func(float64)) *lossObservingCC {
+	return &lossObservingCC{
+		CongestionControl: base,
+		tracker:           lossTracker{onLoss: onLoss},
+	}
+}
+
+func (c *lossObservingCC) OnPacketAcked(number congestion.PacketNumber, ackedBytes, priorInFlight congestion.ByteCount, eventTime monotime.Time) {
+	c.CongestionControl.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
+	c.tracker.record(1, 0, eventTime)
+}
+
+func (c *lossObservingCC) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
+	c.CongestionControl.OnCongestionEvent(number, lostBytes, priorInFlight)
+	c.tracker.record(0, 1, monotime.Now())
+}
+
+type lossObservingCCEx struct {
+	congestion.CongestionControlEx
+	tracker lossTracker
+}
+
+func newLossObservingCCEx(base congestion.CongestionControlEx, onLoss func(float64)) *lossObservingCCEx {
+	return &lossObservingCCEx{
+		CongestionControlEx: base,
+		tracker:             lossTracker{onLoss: onLoss},
+	}
+}
+
+func (c *lossObservingCCEx) OnPacketAcked(number congestion.PacketNumber, ackedBytes, priorInFlight congestion.ByteCount, eventTime monotime.Time) {
+	c.CongestionControlEx.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
+	c.tracker.record(1, 0, eventTime)
+}
+
+func (c *lossObservingCCEx) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
+	c.CongestionControlEx.OnCongestionEvent(number, lostBytes, priorInFlight)
+	c.tracker.record(0, 1, monotime.Now())
+}
+
+func (c *lossObservingCCEx) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
+	c.CongestionControlEx.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	c.tracker.record(len(ackedPackets), len(lostPackets), eventTime)
 }
 
 // DefaultQUICConfig returns a high-throughput, low-jitter, stealth-tuned WhyUDP QUIC configuration:

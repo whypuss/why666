@@ -46,12 +46,12 @@ func (d *dropWindowPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func TestExtremeLossPacketFEC(t *testing.T) {
-	// 1. Clean & moderate links (<10%): MUST stay dormant with 0 overhead!
+	// 1. Clean links (<2%): MUST stay dormant with 0 overhead!
 	enc := NewPacketFECEncoder(nil)
 	enc.SetEnabled(true)
 	defer enc.Close()
 
-	sample1RTT := make([]byte, 1320)
+	sample1RTT := make([]byte, 1252)
 	sample1RTT[0] = 0x41 // QUIC 1-RTT Short Header
 	for i := 1; i < len(sample1RTT); i++ {
 		sample1RTT[i] = byte(i * 31)
@@ -60,22 +60,66 @@ func TestExtremeLossPacketFEC(t *testing.T) {
 	if enc.UpdateLoss(0.00) || enc.IsActive() {
 		t.Fatalf("expected PacketFEC dormant at 0%% loss")
 	}
-	if enc.UpdateLoss(0.09) || enc.IsActive() {
-		t.Fatalf("expected PacketFEC dormant at 9%% loss")
+	if enc.UpdateLoss(0.015) || enc.IsActive() {
+		t.Fatalf("expected PacketFEC dormant at 1.5%% loss")
 	}
 	if dw, pars := enc.Encode(sample1RTT); dw != nil || len(pars) != 0 {
-		t.Fatalf("expected nil wrap when dormant (<10%% loss)")
+		t.Fatalf("expected nil wrap when dormant (<2%% loss)")
 	}
 
-	// 2. Wake at >=10% (K=5, R=1 XOR) and verify outer wire fits strictly <= 1350B!
-	if !enc.UpdateLoss(0.12) || !enc.IsActive() {
-		t.Fatalf("expected PacketFEC active at 12%% loss")
+	// 2a. Light NAT loss tier: 2%..5% (K=10, R=1 XOR, +10% overhead)
+	if !enc.UpdateLoss(0.03) || !enc.IsActive() {
+		t.Fatalf("expected PacketFEC active at 3%% loss")
+	}
+	decLight := NewPacketFECDecoder()
+	var group10 [10][]byte
+	var dataWires10 [10][]byte
+	var pars10 [][]byte
+	for i := 0; i < 10; i++ {
+		pkt := make([]byte, 1252)
+		pkt[0] = 0x41
+		pkt[1] = byte(i + 1)
+		for j := 2; j < len(pkt); j++ {
+			pkt[j] = byte((i*83 + j*17) & 0xFF)
+		}
+		group10[i] = pkt
+		dw, p := enc.Encode(pkt)
+		if dw == nil {
+			t.Fatalf("expected FEC data wrap at 3%% loss")
+		}
+		if StealthUDPHeaderSize+len(dw) > MaxStealthUDPPacketSize {
+			t.Fatalf("FEC data wire size %d exceeds MaxStealthUDPPacketSize (%d)", StealthUDPHeaderSize+len(dw), MaxStealthUDPPacketSize)
+		}
+		dataWires10[i] = dw
+		if i == 9 {
+			pars10 = p
+		}
+	}
+	if len(pars10) != 1 {
+		t.Fatalf("expected 1 XOR parity at 3%% loss (K=10), got %d", len(pars10))
+	}
+	for i := 0; i < 10; i++ {
+		if i == 7 {
+			continue
+		}
+		imm, recs := decLight.Decode(dataWires10[i])
+		if !bytes.Equal(imm, group10[i]) || len(recs) != 0 {
+			t.Fatalf("unexpected immediate decode at i=%d", i)
+		}
+	}
+	if imm, recs := decLight.Decode(pars10[0]); imm != nil || len(recs) != 1 || !bytes.Equal(recs[0], group10[7]) {
+		t.Fatalf("failed to recover dropped 1252B packet #7 in K=10 XOR tier")
+	}
+
+	// 2b. Medium NAT loss tier: 5%..10% (K=6, R=1 XOR) and verify outer wire fits strictly <= 1350B!
+	if !enc.UpdateLoss(0.07) || !enc.IsActive() {
+		t.Fatalf("expected PacketFEC active at 7%% loss")
 	}
 	dec := NewPacketFECDecoder()
-	var group [5][]byte
-	var dataWires [5][]byte
+	var group [6][]byte
+	var dataWires [6][]byte
 	var pars [][]byte
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		pkt := make([]byte, 1320)
 		pkt[0] = 0x41
 		pkt[1] = byte(i + 1)
@@ -85,27 +129,27 @@ func TestExtremeLossPacketFEC(t *testing.T) {
 		group[i] = pkt
 		dw, p := enc.Encode(pkt)
 		if dw == nil {
-			t.Fatalf("expected FEC data wrap at 12%% loss")
+			t.Fatalf("expected FEC data wrap at 7%% loss")
 		}
 		if StealthUDPHeaderSize+len(dw) > MaxStealthUDPPacketSize {
 			t.Fatalf("FEC data wire size %d exceeds MaxStealthUDPPacketSize (%d)", StealthUDPHeaderSize+len(dw), MaxStealthUDPPacketSize)
 		}
 		dataWires[i] = dw
-		if i < 4 && len(p) != 0 {
+		if i < 5 && len(p) != 0 {
 			t.Fatalf("unexpected early parity at i=%d", i)
 		}
-		if i == 4 {
+		if i == 5 {
 			pars = p
 		}
 	}
 	if len(pars) != 1 {
-		t.Fatalf("expected 1 XOR parity at 12%% loss, got %d", len(pars))
+		t.Fatalf("expected 1 XOR parity at 7%% loss, got %d", len(pars))
 	}
 	if StealthUDPHeaderSize+len(pars[0]) > MaxStealthUDPPacketSize {
 		t.Fatalf("FEC parity wire size %d exceeds MaxStealthUDPPacketSize (%d)", StealthUDPHeaderSize+len(pars[0]), MaxStealthUDPPacketSize)
 	}
-	// Drop packet #2 out of 5 -> verify instant XOR reconstruction!
-	for i := 0; i < 5; i++ {
+	// Drop packet #2 out of 6 -> verify instant XOR reconstruction!
+	for i := 0; i < 6; i++ {
 		if i == 2 {
 			continue
 		}
@@ -119,8 +163,8 @@ func TestExtremeLossPacketFEC(t *testing.T) {
 		t.Fatalf("failed to recover dropped 1320B QUIC packet #2 via XOR parity")
 	}
 
-	// 3. Severe loss >=15% (K=4, R=2 GF(256)): verify ALL 6 double-drop patterns out of 4!
-	enc.UpdateLoss(0.20)
+	// 3. Severe loss >=10% (K=4, R=2 GF(256)): verify ALL 6 double-drop patterns out of 4!
+	enc.UpdateLoss(0.12)
 	for dropA := 0; dropA < 4; dropA++ {
 		for dropB := dropA + 1; dropB < 4; dropB++ {
 			d := NewPacketFECDecoder()
@@ -216,12 +260,12 @@ func TestExtremeLossPacketFEC(t *testing.T) {
 		t.Fatalf("expected residual loss <= 6.5%% under 20%% wire loss, got %.2f%%", residualLoss*100)
 	}
 
-	// 5. Hysteresis check: 8% stays active; 5% (<6%) cleanly sleeps!
-	if !enc.UpdateLoss(0.08) || !enc.IsActive() {
-		t.Fatalf("expected hysteresis to keep PacketFEC active at 8%% loss")
+	// 5. Hysteresis check: 1.5% stays active; 0.5% (<1%) cleanly sleeps!
+	if !enc.UpdateLoss(0.015) || !enc.IsActive() {
+		t.Fatalf("expected hysteresis to keep PacketFEC active at 1.5%% loss")
 	}
-	if enc.UpdateLoss(0.05) || enc.IsActive() {
-		t.Fatalf("expected PacketFEC to sleep cleanly at 5%% loss (<6%%)")
+	if enc.UpdateLoss(0.005) || enc.IsActive() {
+		t.Fatalf("expected PacketFEC to sleep cleanly at 0.5%% loss (<1%%)")
 	}
 
 	// 6. Burst-tail 8ms flush timer recovers a lone dropped 1-RTT packet!
