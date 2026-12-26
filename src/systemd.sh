@@ -125,6 +125,28 @@ EOF
         systemctl enable "$is_whynet_service_name"
         systemctl daemon-reload
         ;;
+    tsubasa | $is_tsubasa_service_name)
+        cat >/lib/systemd/system/${is_tsubasa_service_name}.service <<EOF
+[Unit]
+Description=why666 Tsubasa FEC Stream Server
+Documentation=https://github.com/${is_tsubasa_repo}
+After=network.target network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/bin/sh -c 'exec ${is_tsubasa_bin} -config ${is_tsubasa_conf} >>${is_tsubasa_log} 2>&1'
+Restart=on-failure
+RestartSec=3s
+LimitNPROC=10000
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl enable "$is_tsubasa_service_name"
+        systemctl daemon-reload
+        ;;
     esac
 }
 
@@ -236,6 +258,28 @@ depend() {
 EOF
         chmod +x "/etc/init.d/${is_whynet_service_name}"
         rc-update add "$is_whynet_service_name" default
+        ;;
+    tsubasa | $is_tsubasa_service_name)
+        cat >/etc/init.d/${is_tsubasa_service_name} <<EOF
+#!/sbin/openrc-run
+
+name="why666-tsubasa"
+description="why666 Tsubasa FEC Stream Server"
+
+command="${is_tsubasa_bin}"
+command_args="-config ${is_tsubasa_conf}"
+command_background="yes"
+pidfile="/run/\${RC_SVCNAME}.pid"
+output_log="${is_tsubasa_log}"
+error_log="${is_tsubasa_log}"
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+        chmod +x "/etc/init.d/${is_tsubasa_service_name}"
+        rc-update add "$is_tsubasa_service_name" default
         ;;
     esac
 }

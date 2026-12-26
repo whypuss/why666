@@ -905,6 +905,11 @@ manage() {
         is_run_bin=$is_whynet_bin
         is_do_name_msg="WhyNet"
         ;;
+    tsubasa)
+        is_do_name=$is_tsubasa_service_name
+        is_run_bin=$is_tsubasa_bin
+        is_do_name_msg="Tsubasa"
+        ;;
     *)
         is_do_name=$is_app
         is_run_bin=$is_core_bin
@@ -949,6 +954,16 @@ add() {
         whynet | wn | why)
             load whynet.sh
             whynet_setup "${@:2}"
+            return
+            ;;
+        tsubasa | tsu)
+            load tsubasa.sh
+            tsubasa_setup "${@:2}"
+            return
+            ;;
+        masque | warp-masque | h3)
+            load masque.sh
+            masque_register "${@:2}"
             return
             ;;
         ws | tcp | quic | http)
@@ -2295,6 +2310,14 @@ main() {
         load whynet.sh
         whynet_main "${@:2}"
         ;;
+    tsubasa | tsu)
+        load tsubasa.sh
+        tsubasa_main "${@:2}"
+        ;;
+    masque | h3)
+        load masque.sh
+        masque_main "${@:2}"
+        ;;
     ai)
         load ai.sh
         ai_main "${@:2}"
@@ -2436,7 +2459,7 @@ main() {
         msg
         ;;
     start | stop | r | restart)
-        [[ $2 && $2 != 'caddy' && $2 != 'argo' && $2 != 'whynet' ]] && err "无法识别 ($2), 请使用: $is_app $1 [caddy | argo | whynet]"
+        [[ $2 && $2 != 'caddy' && $2 != 'argo' && $2 != 'whynet' && $2 != 'tsubasa' ]] && err "无法识别 ($2), 请使用: $is_app $1 [caddy | argo | whynet | tsubasa]"
         manage "$1" "$2" &
         ;;
     t | test)

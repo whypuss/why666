@@ -128,6 +128,15 @@ is_whynet_key=$is_whynet_dir/tls.key
 is_whynet_log=/var/log/$is_app/whynet.log
 is_whynet_service_name=${is_app}-whynet
 is_whynet_repo=$author/$project
+is_tsubasa_dir=$is_core_dir/tsubasa
+is_tsubasa_bin=$is_core_dir/bin/tsubasa-tun
+is_tsubasa_conf=$is_tsubasa_dir/server.toml
+is_tsubasa_meta=$is_tsubasa_dir/meta.json
+is_tsubasa_log=/var/log/$is_app/tsubasa.log
+is_tsubasa_service_name=${is_app}-tsubasa
+is_tsubasa_repo=AFK-in-RL/tsubasa
+is_masque_dir=$is_core_dir/masque
+is_masque_conf=$is_masque_dir/config.json
 is_log_dir=/var/log/$is_app
 is_sh_bin=/usr/local/bin/$is_app
 is_sh_short_bin=/usr/local/bin/yy
@@ -147,10 +156,12 @@ if [[ $is_systemd ]]; then
     is_caddy_service=$(systemctl list-units --full -all 2>/dev/null | grep caddy.service)
     is_argo_service=$(systemctl list-units --full -all 2>/dev/null | grep "${is_argo_service_name}.service")
     is_whynet_service=$(systemctl list-units --full -all 2>/dev/null | grep "${is_whynet_service_name}.service")
+    is_tsubasa_service=$(systemctl list-units --full -all 2>/dev/null | grep "${is_tsubasa_service_name}.service")
 elif [[ $is_openrc ]]; then
     [[ -f /etc/init.d/caddy ]] && is_caddy_service=1
     [[ -f /etc/init.d/$is_argo_service_name ]] && is_argo_service=1
     [[ -f /etc/init.d/$is_whynet_service_name ]] && is_whynet_service=1
+    [[ -f /etc/init.d/$is_tsubasa_service_name ]] && is_tsubasa_service=1
 fi
 
 is_http_port=80
@@ -224,6 +235,17 @@ if [[ -x $is_whynet_bin ]]; then
     else
         is_whynet_status=$(_red_bg stopped)
         is_whynet_stop=1
+    fi
+fi
+
+# Tsubasa Protocol status
+if [[ -x $is_tsubasa_bin ]]; then
+    is_tsubasa_installed=1
+    if _is_svc_running "$is_tsubasa_service_name" "$is_tsubasa_bin"; then
+        is_tsubasa_status=$(_green running)
+    else
+        is_tsubasa_status=$(_red_bg stopped)
+        is_tsubasa_stop=1
     fi
 fi
 
