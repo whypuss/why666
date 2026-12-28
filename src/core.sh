@@ -46,6 +46,8 @@ mainmenu=(
     "删除配置"
     "CF Argo 隧道"
     "WhyNet 混合加速协议"
+    "Tsubasa FEC 抗丢包协议"
+    "WARP MASQUE H3"
     "AI 部署与导出"
     "运行管理"
     "更新"
@@ -2223,6 +2225,7 @@ is_main_menu() {
     [[ $is_caddy ]] && msg "Caddy ${is_caddy_ver}: $is_caddy_status"
     [[ $is_argo_installed ]] && msg "CF Argo ${is_argo_ver}: $is_argo_status"
     [[ $is_whynet_installed ]] && msg "WhyNet ${is_whynet_ver}: $is_whynet_status"
+    [[ $is_tsubasa_installed ]] && msg "Tsubasa: $is_tsubasa_status"
     msg "仓库(GitHub): $(msg_ul "https://github.com/${is_sh_repo}")"
     is_main_start=1
     ask mainmenu
@@ -2240,15 +2243,23 @@ is_main_menu() {
         whynet_menu
         ;;
     7)
+        load tsubasa.sh
+        tsubasa_menu
+        ;;
+    8)
+        load masque.sh
+        masque_menu
+        ;;
+    9)
         load ai.sh
         ai_menu
         ;;
-    8)
+    10)
         ask list is_do_manage "启动 停止 重启"
         manage "$REPLY" &
         msg "\n管理状态执行: $(_green "$is_do_manage")\n"
         ;;
-    9)
+    11)
         is_tmp_list=("更新 $is_core_name" "更新脚本")
         [[ $is_caddy ]] && is_tmp_list+=("更新 Caddy")
         [[ $is_argo_installed ]] && is_tmp_list+=("更新 Cloudflared (Argo)")
@@ -2262,13 +2273,13 @@ is_main_menu() {
         *) update core ;;
         esac
         ;;
-    10) uninstall ;;
-    11)
+    12) uninstall ;;
+    13)
         msg
         load help.sh
         show_help
         ;;
-    12)
+    14)
         ask list is_do_other "启用BBR 查看日志 测试运行 重装脚本 设置DNS 导入旧配置"
         case $REPLY in
         1)
@@ -2288,7 +2299,7 @@ is_main_menu() {
         6) load import.sh ;;
         esac
         ;;
-    13)
+    15)
         load help.sh
         about
         ;;

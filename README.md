@@ -4,15 +4,18 @@
 
 - **GitHub 仓库**：https://github.com/whypuss/why666
 - **在线完整使用说明书与指令生成器**：https://whycat666.pages.dev/
-- **Android / 全平台专用客户端 (NekoBox WhyNet)**：https://github.com/whypuss/nekobox-whynet/releases/latest
-- **新一代零冗余协议 YNet2（WhyNet v5.0 Plan B）**：https://github.com/whypuss/ynet2（独立一键部署：`curl -fsSL https://raw.githubusercontent.com/whypuss/ynet2/main/install.sh | sudo bash`）
+- **全平台客户端 (NekoBox Android/OpenWrt + v2rayN macOS/Windows)**：https://github.com/whypuss/nekobox-whynet/releases/latest
 
 **核心特性：**
 - **极速多配置并行架构**：基于 `/etc/why666/conf/*.json` 独立多配置管理，秒级增删改查、Caddy 自动 TLS、完整兼容 `systemd` 与 `OpenRC`（Ubuntu / Debian / CentOS / Rocky / SUSE / Alpine，`amd64` / `arm64`），提供主命令 `why666` 与短命令 `yy`。
 - **自研 WhyNet 混合加速协议（TLS 1.3 + QUIC/UDP 同端口双通道）**：
   - 同一端口同时承载 **TLS 1.3 (TCP + HTTP/1.1 Upgrade 伪装)** 与 **QUIC (UDP + RFC 9221 Datagrams)**，统一 16 字节 `SessionID` 绑定与乱序重排/去重引擎；
   - 支持 4 种加速模式：`hybrid`（RTT/负载加权动态分流 + 小包双路竞速 + 零丢包故障转移）、`race`（双路冗余极速模式）、`udp`（QUIC 优先 + TLS 自动回落）、`tls`（纯 TLS 1.3）；
-  - 单二进制自带服务端 + 客户端（内置本地 SOCKS5 TCP/UDP + HTTP 代理 + `whynet check` 双通道握手自检 + `whynet bench` 压测），原生支持 NAT VPS 外部端口映射（`ext_port`）与自定义入口 IP/域名（`ext_host`），并提供基于 `NekoBoxForAndroid` 原生 `libcore` 的 [Android 客户端 APK](https://github.com/whypuss/NekoBoxForAndroid-WhyNet/releases/latest)。
+  - 单二进制自带服务端 + 客户端（内置本地 SOCKS5 TCP/UDP + HTTP 代理 + `whynet check` 双通道握手自检 + `whynet bench` 压测），原生支持 NAT VPS 外部端口映射（`ext_port`）与自定义入口 IP/域名（`ext_host`），并提供全平台客户端 [NekoBox + v2rayN WhyNet](https://github.com/whypuss/nekobox-whynet/releases/latest)。
+- **Tsubasa 抗高丢包 FEC + 多路径混淆流协议（[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)）**：
+  - 内置 `why666 tsubasa` 一键安装 `tsubasa-tun` 服务端（默认开启 `-streams` + `-fec` + `-obfs tls`），在高丢包国际线路下通过前向纠错（FEC/HARQ）与流层拥塞控制保持满速与低延迟，直接输出 `tsubasa://` 分享链接。
+- **Cloudflare WARP MASQUE H3（HTTP/3 CONNECT-IP）**：
+  - 内置 `why666 masque` 一键生成 ECDSA P-256 密钥并自动向 Cloudflare WARP 注册凭证，输出通用 `masque://` 分享链接与 Clash Mihomo H3 YAML。
 - **现代代理协议全栈原生支持**（由官方 `sing-box >= 1.14` 单核心驱动）：
   - **NaiveProxy**（支持 `naive` / `native` / `nv` 别名，TCP HTTP/2 + UDP HTTP/3 QUIC BBR，支持 sing-box 1.14 内置 ACME 自动签发或本地证书，输出 V2rayN/Karing/Nekobox/Shadowrocket 四种分享链接）
   - **Snell v6 / v5**（原生支持 Snell v6 流量整形 `default` / `unshaped` / `unsafe-raw`，同步输出 Nekobox/sing-box 链接、Shadowrocket 链接与 Surge 配置行）
@@ -89,6 +92,10 @@ why666 add whynet 82 11882       # NAT VPS 模式: 本机监听 82, 分享链接
 why666 whynet host 1.2.3.4       # 设置自定义入口 IP / 域名 (适用 NAT 入口≠出口 或局域网服务器)
 why666 whynet doctor             # WhyNet 全链路自检诊断 (进程 + 端口 + 本机 TLS/QUIC 握手测试)
 why666 whynet                    # 打开 WhyNet 交互管理菜单 (支持 mode/port/nat/host/doctor/bench/del)
+why666 add tsubasa               # 一键安装 Tsubasa 抗丢包 FEC 流协议 (支持 why666 add tsubasa [port] [password])
+why666 tsubasa                   # 打开 Tsubasa 交互管理菜单 (安装/查看链接/重启/卸载)
+why666 add masque                # 一键注册 Cloudflare WARP MASQUE H3 并输出 masque:// 链接与 Clash H3 YAML
+why666 masque                    # 打开 WARP MASQUE H3 交互管理菜单
 why666 add reality               # 一键添加 VLESS-REALITY
 why666 add hy2                   # 一键添加 Hysteria2
 why666 add tuic                  # 一键添加 TUIC v5
@@ -145,6 +152,8 @@ why666 uninstall                 # 完整卸载
 | 协议 | 命令简写 | 特点与说明 |
 |---|---|---|
 | **WhyNet (自研)** | `whynet` / `wn` | **TLS 1.3 + QUIC/UDP 同端口双通道混合加速**，支持 `hybrid`/`race`/`udp`/`tls` 四模式与原生 UDP 转发 |
+| **Tsubasa** | `tsubasa` / `tsu` | **FEC/HARQ 抗高丢包 + 多路径混淆流协议**（[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)），无需域名，输出 `tsubasa://` 链接 |
+| **WARP MASQUE H3** | `masque` / `h3` | **Cloudflare WARP HTTP/3 CONNECT-IP**，一键注册输出 `masque://` 链接与 Clash H3 YAML |
 | AnyTLS | `anytls` | **默认推荐**，自签 TLS 或内置 ACME 域名证书 |
 | VLESS-REALITY | `reality` / `r` | Vision 流控，无需域名和证书 |
 | VLESS-HTTP2-REALITY | `rh2` | HTTP/2 + REALITY |
@@ -165,6 +174,7 @@ why666 uninstall                 # 完整卸载
 ## 核心依赖组件
 
 - [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — 通用代理核心
+- [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) — 抗高丢包 FEC + 多路径混淆流协议
 - [cloudflare/cloudflared](https://github.com/cloudflare/cloudflared) — Cloudflare Tunnel 客户端
 - [caddyserver/caddy](https://github.com/caddyserver/caddy) — 自动化 HTTPS 反向代理
 
