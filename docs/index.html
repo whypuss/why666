@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>why666 使用說明書 — sing-box 多協議一鍵腳本手冊與指令生成器</title>
-  <meta name="description" content="why666 官方使用說明書：完整收錄所有 sing-box 協議新增指令（AnyTLS、Snell v6、NaiveProxy、VLESS-REALITY、Hysteria2 等）、單條指令拼裝器、CF Argo 隧道、AI 無交互部署與排錯指南。" />
+  <meta name="description" content="why666 官方使用說明書：完整收錄所有 sing-box 與擴充協議新增指令（WhyNet、Tsubasa、WARP MASQUE H3、AnyTLS、Snell v6、NaiveProxy、VLESS-REALITY、Hysteria2 等）、單條指令拼裝器、CF Argo 隧道、AI 無交互部署與排錯指南。" />
   <style>
     :root {
       --bg: #f0f7ff;
@@ -913,7 +913,7 @@
       <span class="brand-badge">v3.9.9</span>
     </a>
     <div class="search-wrap">
-      <input id="globalSearch" type="search" placeholder="搜尋協議或指令，如 snell / naive / argo / passwd" autocomplete="off" />
+      <input id="globalSearch" type="search" placeholder="搜尋協議或指令，如 tsubasa / whynet / masque / snell / argo" autocomplete="off" />
       <span class="search-kbd">/</span>
     </div>
     <div class="top-actions">
@@ -997,6 +997,7 @@
         <span class="pill accent">短命令: yy</span>
         <span class="pill accent">查看全部節點: yy ai json</span>
         <span class="pill ok">預設協議: AnyTLS</span>
+        <span class="pill ok">擴充: WhyNet / Tsubasa / MASQUE H3</span>
         <span class="pill">核心: sing-box ≥ 1.14</span>
         <span class="pill">支援 Ubuntu / Debian / CentOS / Rocky / SUSE / Alpine</span>
         <span class="pill">amd64 / arm64 · systemd &amp; OpenRC</span>
@@ -1026,7 +1027,8 @@
       </div>
 
       <div class="callout">
-        <strong>快速規則：</strong>所有參數都支援填入 <code>auto</code> 代表隨機產生。只想開互動選單直接輸入 <code>yy</code>；想一次查看全部節點與連結直接執行 <code>yy ai json</code>（或用 <code>yy ls</code> 看簡潔列表）；想快速一鍵建節點就用 <code>yy add &lt;協議&gt; [參數...]</code>，例如 <code>yy add anytls 443</code>、<code>yy add snell</code>、<code>yy add reality</code>。
+        <strong>快速規則：</strong>所有參數都支援填入 <code>auto</code> 代表隨機產生。只想開互動選單直接輸入 <code>yy</code>（主選單 <code>6</code> WhyNet、<code>7</code> Tsubasa、<code>8</code> WARP MASQUE H3）；想一次查看全部節點與連結直接執行 <code>yy ai json</code>（或用 <code>yy ls</code> 看簡潔列表）；想快速一鍵建節點就用 <code>yy add &lt;協議&gt; [參數...]</code>，例如 <code>yy add tsubasa</code>、<code>yy add masque</code>、<code>yy add whynet</code>、<code>yy add anytls 443</code>、<code>yy add snell</code>、<code>yy add reality</code>。
+        <br /><strong>全平台客戶端：</strong>支援 Android APK / macOS DMG / Windows EXE / OpenWrt <code>.ipk</code>：<a href="https://github.com/whypuss/nekobox-whynet/releases/latest" target="_blank" rel="noopener noreferrer">whypuss/nekobox-whynet Releases</a>（使用 Tsubasa 請更新至 <code>v2.2.2+</code>）。
       </div>
     </section>
 
@@ -1316,7 +1318,7 @@
       cat: 'nodomain',
       badges: [['自研協議', 'ok'], ['TLS + UDP 同埠混合加速', 'warn']],
       syntax: 'yy add whynet [port] [mode|ext_port] [sni|ext_port]',
-      note: 'why666 自研雙通道混合加速協議：同端口同時監聽 TLS 1.3 (TCP) 與 QUIC (UDP)，支援智能動態分流疊加 (hybrid)、雙路冗餘競速 (race)、UDP 優先自動回落 TLS (udp) 與純 TLS (tls)，原生支援 NAT 外部端口與自訂入口 IP，並提供 Android 專用客戶端 (github.com/whypuss/NekoBoxForAndroid-WhyNet)。',
+      note: 'why666 自研雙通道混合加速協議：同端口同時監聽 TLS 1.3 (TCP) 與 QUIC (UDP)，支援智能動態分流疊加 (hybrid)、雙路冗餘競速 (race)、UDP 優先自動回落 TLS (udp) 與純 TLS (tls)，原生支援 NAT 外部端口與自訂入口 IP，並提供全平台客戶端 (github.com/whypuss/nekobox-whynet/releases/latest)。',
       fields: [
         { key: 'port', label: '本機同埠 TCP+UDP [port]', placeholder: '留空隨機，如 8443' },
         { key: 'mode', label: '加速模式或 NAT 外部埠 [mode]', placeholder: 'hybrid / race / udp / tls 或外部埠號' },
@@ -1326,6 +1328,48 @@
         { desc: '一鍵建立 WhyNet 混合加速節點', cmd: 'yy add whynet' },
         { desc: 'NAT VPS 模式 (機內 82 / 外部 11882) 與自檢', cmd: 'yy add whynet 82 11882 && yy whynet doctor' },
         { desc: '自訂入口 IP 與切換加速模式', cmd: 'yy whynet host 1.2.3.4 && yy whynet mode hybrid' }
+      ]
+    },
+    {
+      id: 'tsubasa',
+      name: 'Tsubasa (抗丟包 FEC 流)',
+      aliases: 'tsubasa / tsu',
+      cat: 'nodomain',
+      badges: [['抗高丟包推薦', 'accent'], ['免域名', 'ok'], ['UDP + FEC/HARQ', 'warn']],
+      syntax: 'yy add tsubasa [port] [password] [obfs] [look] [sni]',
+      note: '基於 AFK-in-RL/tsubasa 的抗高丟包 FEC/HARQ 與多路流協議（預設開啟 streams + FEC + obfs），可透過互動選單 yy → 7 或指令 yy add tsubasa 安裝，並輸出 tsubasa:// 分享連結（亦支援 yy tsubasa add / info / restart / del）。需放行對應 UDP 端口；舊版腳本請先執行 yy update sh 升級。客戶端請使用 nekobox-whynet v2.2.2+（Android / macOS / Windows / OpenWrt）。',
+      fields: [
+        { key: 'port', label: 'UDP 端口 [port]', placeholder: '留空隨機 (15300-55000)，如 20162' },
+        { key: 'password', label: '密碼 [password]', placeholder: '留空自動生成 32 位 hex (或填 auto)' },
+        { key: 'obfs', label: '混淆前綴 [obfs]', type: 'select', options: [['', '預設 (tls)'], ['tls', 'tls (預設 TLS 記錄頭)'], ['none', 'none (UDP 無固定頭)']] },
+        { key: 'look', label: '連線外觀 [look] (選填)', type: 'select', options: [['', '預設 (依 obfs)'], ['quic', 'quic (模擬 QUIC 握手)']] },
+        { key: 'sni', label: 'QUIC 偽裝域名 [sni] (選填)', placeholder: '搭配 look=quic，如 www.cloudflare.com' }
+      ],
+      examples: [
+        { desc: '一鍵建立 Tsubasa 節點（最簡指令）', cmd: 'yy add tsubasa' },
+        { desc: '指定 UDP 端口（自動產生密碼）', cmd: 'yy add tsubasa 20162' },
+        { desc: '指定端口與密碼，使用無固定頭混淆', cmd: 'yy add tsubasa 20162 mysecretpass none' },
+        { desc: '啟用 QUIC 握手偽裝', cmd: 'yy add tsubasa 20162 auto none quic www.cloudflare.com' },
+        { desc: '查看 tsubasa:// 分享連結與管理', cmd: 'yy tsubasa info' },
+        { desc: '打開 Tsubasa 互動選單 / 卸載', cmd: 'yy tsubasa' }
+      ]
+    },
+    {
+      id: 'masque',
+      name: 'WARP MASQUE H3',
+      aliases: 'masque / warp-masque / h3',
+      cat: 'nodomain',
+      badges: [['免域名', 'ok'], ['HTTP/3 CONNECT-IP', 'accent']],
+      syntax: 'yy add masque [endpoint_ip] [port]',
+      note: '自動產生 ECDSA P-256 金鑰並向 Cloudflare WARP 註冊 MASQUE (HTTP/3 CONNECT-IP) 憑證，同步輸出通用 masque:// 分享連結與 Clash Mihomo H3 YAML 檔（亦可由主選單 yy → 8 管理）。',
+      fields: [
+        { key: 'endpoint_ip', label: '端點 IP [endpoint_ip]', placeholder: '預設 162.159.198.2' },
+        { key: 'port', label: 'UDP 端口 [port]', placeholder: '預設 443' }
+      ],
+      examples: [
+        { desc: '一鍵註冊並輸出 masque:// 與 YAML', cmd: 'yy add masque' },
+        { desc: '指定 WARP 端點 IP 與端口', cmd: 'yy add masque 162.159.198.2 443' },
+        { desc: '查看分享連結 / Clash H3 YAML', cmd: 'yy masque info && yy masque yaml' }
       ]
     },
     {
@@ -1627,7 +1671,9 @@
 
   const MANAGE_ROWS = [
     ['yy ai json', '查看全部節點與連結（推薦）', '一次以結構化 JSON 列出所有已建節點參數、Argo 狀態與全部客戶端分享連結'],
-    ['yy', '開啟互動主選單', '無參數執行進入數字選單，適合新手操作'],
+    ['yy', '開啟互動主選單', '無參數執行進入數字選單（6: WhyNet、7: Tsubasa、8: WARP MASQUE H3）'],
+    ['yy tsubasa / yy tsubasa info', 'Tsubasa 節點管理與連結', '互動管理、查看 tsubasa:// 分享連結、重啟或卸載（亦支援短別名 yy tsu）'],
+    ['yy masque / yy masque info / yaml', 'WARP MASQUE H3 管理', '註冊憑證、查看 masque:// 分享連結或 Clash H3 YAML（亦支援短別名 yy h3）'],
     ['yy ls', '列出所有節點名稱', '顯示 /etc/why666/conf/ 下所有配置檔名與 CF Argo 狀態'],
     ['yy info [名稱]', '查看節點詳細資訊', '顯示協議參數、連結、Surge 行等；例如 yy info snell 或 yy info 443'],
     ['yy url [名稱]', '僅輸出分享連結', '方便純文字複製導入客戶端'],
@@ -1674,7 +1720,7 @@
 
   const OPS_ROWS = [
     ['yy status', '查看 sing-box / Caddy / CF Argo 全部服務狀態'],
-    ['yy start / stop / restart [caddy|argo]', '啟動、停止或重啟指定服務（預設為 sing-box）'],
+    ['yy start / stop / restart [caddy|argo|whynet|tsubasa]', '啟動、停止或重啟指定服務（預設為 sing-box）'],
     ['yy update sh', '更新 why666 腳本至最新 Release（同步更新短命令）'],
     ['yy update core [版本號]', '更新 sing-box 核心（例如 yy update core 或指定 v1.14.4）'],
     ['yy update caddy / yy update argo', '分別更新 Caddy 或 cloudflared'],
@@ -1707,6 +1753,10 @@
     {
       q: '5. 如何同時運行多個不同協議的節點？',
       a: '<code>why666</code> 天生就是多配置並行架構，每次執行 <code>yy add &lt;協議&gt;</code> 都會在 <code>/etc/why666/conf/</code> 新增獨立 JSON 檔，互不覆蓋。隨時用 <code>yy ls</code> 查看全部節點，或用 <code>yy ai json</code> 一次匯出所有連結。'
+    },
+    {
+      q: '6. Tsubasa 怎麼新增？為什麼 URL 測試會通但開啟 VPN 後無法上網？',
+      a: '在伺服器執行 <code>yy update sh</code> 升級到最新腳本後，輸入 <code>yy add tsubasa</code>（或從 <code>yy</code> 主選單選 <code>7. Tsubasa FEC 抗丢包协议</code>）即可部署並取得 <code>tsubasa://...</code> 連結；記得在防火牆與雲端安全群組放行對應的 <strong>UDP 端口</strong>。若在 Android NekoBox 出現「URL 測速正常但開啟 VPN 打不開網頁」，請將客戶端升級至 <a href="https://github.com/whypuss/nekobox-whynet/releases/latest" target="_blank" rel="noopener noreferrer">v2.2.2+</a>（已修復 <code>VpnService.protect</code> 路由迴圈與 UDP 延遲綁定問題）。若需多裝置共用同一節點，可在 <code>/etc/why666/tsubasa/server.toml</code> 加入 <code>multi = true</code> 後執行 <code>yy restart tsubasa</code>。'
     }
   ];
 
