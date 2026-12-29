@@ -4,7 +4,13 @@
 tsubasa_ensure_bin() {
     mkdir -m 700 -p "$is_tsubasa_dir"
     mkdir -p "$is_core_dir/bin" "$is_log_dir"
-    [[ -x $is_tsubasa_bin ]] && return 0
+    if [[ -x $is_tsubasa_bin ]]; then
+        if "$is_tsubasa_bin" -version &>/dev/null; then
+            return 0
+        fi
+        msg "$(_yellow "检测到损坏的 tsubasa-tun 文件, 正在重新下载...")"
+        rm -f "$is_tsubasa_bin"
+    fi
 
     local arch_tag=""
     case "$is_arch" in
@@ -14,7 +20,7 @@ tsubasa_ensure_bin() {
     esac
 
     msg "$(_yellow "正在获取最新版 tsubasa-tun (${arch_tag})...")"
-    local latest_url tag tmp_dir archive
+    local latest_url tag tmp_dir archive magic
     latest_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${is_tsubasa_repo}/releases/latest" 2>/dev/null)
     tag="${latest_url##*/}"
     [[ -z $tag || $tag == "latest" ]] && err "获取 Tsubasa 最新版本失败, 请检查网络连接."
@@ -23,33 +29,44 @@ tsubasa_ensure_bin() {
     local dl_ok=0
     local cand
     for cand in \
-        "https://github.com/${is_tsubasa_repo}/releases/download/${tag}/tsubasa-tun-${arch_tag}" \
         "https://github.com/${is_tsubasa_repo}/releases/download/${tag}/tsubasa-${tag#v}-${arch_tag}.tar.gz" \
-        "https://github.com/${is_tsubasa_repo}/releases/download/${tag}/tsubasa-${arch_tag}.tar.gz"; do
+        "https://github.com/${is_tsubasa_repo}/releases/download/${tag}/tsubasa-${arch_tag}.tar.gz" \
+        "https://github.com/${is_tsubasa_repo}/releases/download/${tag}/tsubasa-tun-${arch_tag}"; do
         archive="$tmp_dir/pkg"
+        rm -f "$archive"
         if curl -fsSL "$cand" -o "$archive" 2>/dev/null && [[ -s $archive ]]; then
-            if file "$archive" 2>/dev/null | grep -qi 'gzip\|tar'; then
-                tar -xzf "$archive" -C "$tmp_dir" 2>/dev/null || true
-                local found
-                found=$(find "$tmp_dir" -type f -name 'tsubasa-tun' | head -n1)
-                if [[ -n $found ]]; then
-                    cp -f "$found" "$is_tsubasa_bin"
-                    chmod +x "$is_tsubasa_bin"
+            magic=$(head -c 2 "$archive" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')
+            if [[ $cand == *.tar.gz || $cand == *.tgz || $magic == "1f8b" ]]; then
+                rm -rf "$tmp_dir/extract"
+                mkdir -p "$tmp_dir/extract"
+                if tar -xzf "$archive" -C "$tmp_dir/extract" 2>/dev/null; then
+                    local found
+                    found=$(find "$tmp_dir/extract" -type f -name 'tsubasa-tun' | head -n1)
+                    if [[ -n $found ]]; then
+                        cp -f "$found" "$is_tsubasa_bin"
+                        chmod +x "$is_tsubasa_bin"
+                        if "$is_tsubasa_bin" -version &>/dev/null; then
+                            dl_ok=1
+                            break
+                        fi
+                        rm -f "$is_tsubasa_bin"
+                    fi
+                fi
+            elif [[ $magic == "7f45" ]]; then
+                cp -f "$archive" "$is_tsubasa_bin"
+                chmod +x "$is_tsubasa_bin"
+                if "$is_tsubasa_bin" -version &>/dev/null; then
                     dl_ok=1
                     break
                 fi
-            else
-                cp -f "$archive" "$is_tsubasa_bin"
-                chmod +x "$is_tsubasa_bin"
-                dl_ok=1
-                break
+                rm -f "$is_tsubasa_bin"
             fi
         fi
     done
     rm -rf "$tmp_dir"
 
     if [[ $dl_ok -ne 1 ]]; then
-        err "下载 tsubasa-tun (${tag} / ${arch_tag}) 失败, 请检查 Release 资产或网络连接."
+        err "下载或校验 tsubasa-tun (${tag} / ${arch_tag}) 失败, 请检查 Release 资产或网络连接."
     fi
     is_tsubasa_installed=1
     is_tsubasa_ver=$("$is_tsubasa_bin" -version 2>&1 | head -n1)
@@ -94,6 +111,7 @@ tsubasa_setup() {
 mode = "server"
 listen = ":${port}"
 tun-addr = "10.9.0.1/24"
+multi = true
 streams = true
 fec = true
 obfs = true
